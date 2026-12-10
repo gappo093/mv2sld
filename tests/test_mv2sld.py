@@ -111,9 +111,11 @@ def test_normalize_story_makes_even_slides():
 
 
 def test_story_json_roundtrip():
-    story = mv2sld.Story("表紙", "副題", [mv2sld.SlideSpec("見出し", _items(3))])
+    story = mv2sld.Story("表紙", "副題", [mv2sld.SlideSpec("見出し", _items(3), "原稿")],
+                         script="表紙の原稿")
     again = mv2sld.Story.from_json(story.to_json())
     assert again.title == "表紙" and again.subtitle == "副題"
+    assert again.script == "表紙の原稿" and again.slides[0].script == "原稿"
     assert [i.title for i in again.items()] == ["t0", "t1", "t2"]
 
 
@@ -140,9 +142,9 @@ def test_cli_creates_pptx(video: Path, tmp_path: Path, per: int):
 def test_template_and_story(video: Path, template: Path, tmp_path: Path):
     story_path = tmp_path / "story.json"
     story_path.write_text(json.dumps({
-        "title": "合成動画の説明", "subtitle": "テスト",
+        "title": "合成動画の説明", "subtitle": "テスト", "script": "表紙の原稿、です。",
         "slides": [
-            {"title": "前半", "items": [
+            {"title": "前半", "script": "前半の原稿です。", "items": [
                 {"time": 2, "start": 0, "end": 4, "title": "赤い画面", "description": "説明1"},
                 {"time": 6, "start": 4, "end": 8, "title": "緑の画面", "description": "説明2"}]},
             {"title": "後半", "items": [
@@ -183,6 +185,12 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
                                                              "白い画面", "黒い画面", "最後の画面"}:
                 size = sh.text_frame.paragraphs[0].runs[0].font.size.pt
                 assert 18 <= size <= 22
+    # ノート欄: 静止画の一覧を残し、その後ろに発表原稿を追記する (句読点も統一)
+    notes = [s.notes_slide.notes_text_frame.text for s in slides]
+    assert notes[0].startswith("動画:") and notes[0].endswith("【発表原稿】\n表紙の原稿，です．")
+    assert notes[1].startswith("[1] ") and "説明1" in notes[1]
+    assert notes[1].endswith("\n\n【発表原稿】\n前半の原稿です．")
+    assert "【発表原稿】" not in notes[2]  # 原稿の無いスライドは一覧だけ
 
 
 def test_missing_template(video: Path, tmp_path: Path):
@@ -196,12 +204,12 @@ def test_ai_story_parses_response(monkeypatch):
     import types
 
     payload = {
-        "title": "表紙", "subtitle": "副題",
+        "title": "表紙", "subtitle": "副題", "script": "表紙の原稿",
         "slides": [
-            {"title": "前半", "items": [
+            {"title": "前半", "script": "前半の原稿", "items": [
                 {"scene": 1, "title": "A", "description": "a"},
                 {"scene": 2, "title": "B", "description": "b"}]},
-            {"title": "後半", "items": [
+            {"title": "後半", "script": "", "items": [
                 {"scene": 3, "title": "C", "description": "c"},
                 {"scene": 3, "title": "重複", "description": ""},  # 重複は除外される
                 {"scene": 99, "title": "範囲外", "description": ""}]},
@@ -237,6 +245,7 @@ def test_ai_story_parses_response(monkeypatch):
     assert story.title == "表紙"
     assert [s.title for s in story.slides] == ["前半", "後半"]
     assert [i.title for i in story.items()] == ["A", "B", "C"]
+    assert story.script == "表紙の原稿" and story.slides[0].script == "前半の原稿"
     assert captured["model"] == mv2sld.AI_MODEL
     images = [c for c in captured["messages"][0]["content"] if c["type"] == "image"]
     assert len(images) == 3

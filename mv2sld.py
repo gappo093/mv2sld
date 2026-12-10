@@ -242,14 +242,15 @@ def encode_jpeg(img: np.ndarray, max_w: int, quality: int) -> bytes:
 #
 # ストーリーは JSON で保存・編集できる:
 # {
-#   "title": "表紙タイトル", "subtitle": "表紙サブタイトル",
+#   "title": "表紙タイトル", "subtitle": "表紙サブタイトル", "script": "表紙の発表原稿",
 #   "slides": [
-#     {"title": "スライドのタイトル",
+#     {"title": "スライドのタイトル", "script": "このスライドの発表原稿",
 #      "items": [{"time": 12.5, "start": 10.0, "end": 20.0,
 #                 "title": "静止画のタイトル", "description": "説明"}]}
 #   ]
 # }
 # time は静止画として切り出す時刻 (秒)。--story で読み込むとこの時刻のフレームを使う.
+# script (省略可) は発表原稿。ノート欄の静止画一覧の後ろに追記する.
 
 SLIDE_LAYOUTS = (2, 4)  # 1 スライドの静止画は 2 枚 (横並び) か 4 枚 (2×2)
 
@@ -268,6 +269,7 @@ class Item:
 class SlideSpec:
     title: str
     items: list[Item]
+    script: str = ""
 
 
 @dataclass
@@ -275,18 +277,23 @@ class Story:
     title: str
     subtitle: str
     slides: list[SlideSpec]
+    script: str = ""
 
     def to_json(self) -> str:
-        return json.dumps({
-            "title": self.title,
-            "subtitle": self.subtitle,
-            "slides": [{
-                "title": s.title,
-                "items": [{"time": round(i.time, 2), "start": round(i.start, 2),
+        def slide(s: SlideSpec) -> dict:
+            d = {"title": s.title}
+            if s.script:
+                d["script"] = s.script
+            d["items"] = [{"time": round(i.time, 2), "start": round(i.start, 2),
                            "end": round(i.end, 2), "title": i.title,
-                           "description": i.description} for i in s.items],
-            } for s in self.slides],
-        }, ensure_ascii=False, indent=2)
+                           "description": i.description} for i in s.items]
+            return d
+
+        d = {"title": self.title, "subtitle": self.subtitle}
+        if self.script:
+            d["script"] = self.script
+        d["slides"] = [slide(s) for s in self.slides]
+        return json.dumps(d, ensure_ascii=False, indent=2)
 
     @classmethod
     def from_json(cls, text: str) -> "Story":
@@ -299,8 +306,10 @@ class Story:
                           title=i.get("title", ""),
                           description=i.get("description", "")) for i in s.get("items", [])]
             if items:
-                slides.append(SlideSpec(title=s.get("title", ""), items=items))
-        return cls(title=d.get("title", ""), subtitle=d.get("subtitle", ""), slides=slides)
+                slides.append(SlideSpec(title=s.get("title", ""), items=items,
+                                        script=s.get("script", "")))
+        return cls(title=d.get("title", ""), subtitle=d.get("subtitle", ""), slides=slides,
+                   script=d.get("script", ""))
 
     def items(self) -> list[Item]:
         return [i for s in self.slides for i in s.items]
@@ -318,8 +327,10 @@ def apply_punctuation(story: "Story", style: str) -> "Story":
     table = PUNCTUATION[style]
     story.title = story.title.translate(table)
     story.subtitle = story.subtitle.translate(table)
+    story.script = story.script.translate(table)
     for s in story.slides:
         s.title = s.title.translate(table)
+        s.script = s.script.translate(table)
         for it in s.items:
             it.title = it.title.translate(table)
             it.description = it.description.translate(table)
@@ -384,13 +395,15 @@ def normalize_story(story: Story, per_slide: int, log=None) -> Story:
         sizes = even_chunks(len(s.items), per_slide)
         for k, size in enumerate(sizes):
             suffix = f"（{k + 1}/{len(sizes)}）"
-            out.append(SlideSpec(s.title + suffix, s.items[pos:pos + size]))
+            out.append(SlideSpec(s.title + suffix, s.items[pos:pos + size],
+                                 s.script if k == 0 else ""))
             pos += size
     i = 0
     while i < len(out) - 1:  # 隣り合う奇数枚のスライドを統合して偶数にする
         a, b = len(out[i].items), len(out[i + 1].items)
         if a % 2 and b % 2 and a + b <= per_slide:
             out[i].items.extend(out[i + 1].items)
+            out[i].script = "\n".join(t for t in (out[i].script, out[i + 1].script) if t)
             del out[i + 1]
         i += 1
     if log:
@@ -413,12 +426,14 @@ AI_SCHEMA = {
     "properties": {
         "title": {"type": "string", "description": "表紙のタイトル"},
         "subtitle": {"type": "string", "description": "表紙のサブタイトル (1 行)"},
+        "script": {"type": "string", "description": "表紙の発表原稿"},
         "slides": {
             "type": "array",
             "items": {
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "スライドのタイトル"},
+                    "script": {"type": "string", "description": "このスライドの発表原稿"},
                     "items": {
                         "type": "array",
                         "items": {
@@ -433,12 +448,12 @@ AI_SCHEMA = {
                         },
                     },
                 },
-                "required": ["title", "items"],
+                "required": ["title", "script", "items"],
                 "additionalProperties": False,
             },
         },
     },
-    "required": ["title", "subtitle", "slides"],
+    "required": ["title", "subtitle", "script", "slides"],
     "additionalProperties": False,
 }
 
@@ -455,6 +470,7 @@ def ai_prompt(video_name: str, n: int, per_slide: int, extra: str | None) -> str
 - items[].title: その静止画で何が起きているか（20 文字以内）。
 - items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 45 文字以内で。
 - title / subtitle: 動画全体の内容が分かる表紙のタイトルとサブタイトル。
+- script / slides[].script: そのページを説明するときに読み上げる発表原稿（話し言葉の「です・ます」調、1 ページ 150〜300 文字程度）。静止画の番号に触れながら流れを説明してください。
 - 画面に書かれていないことを推測で断定しないでください。すべて日本語で書いてください。
 """ + (f"\n補足情報: {extra}\n" if extra else "")
 
@@ -505,10 +521,11 @@ def ai_story(scenes: list[Scene], video_name: str, per_slide: int, *,
                 used.add(k)
                 items.append(_scene_item(scenes[k], it["title"], it["description"]))
         if items:
-            slides.append(SlideSpec(s["title"], items))
+            slides.append(SlideSpec(s["title"], items, s.get("script", "")))
     if not slides:
         raise RuntimeError("Claude の応答からスライド構成を作れませんでした")
-    return Story(title=data["title"], subtitle=data["subtitle"], slides=slides)
+    return Story(title=data["title"], subtitle=data["subtitle"], slides=slides,
+                 script=data.get("script", ""))
 
 
 # ==========================================================================
@@ -695,7 +712,10 @@ class Deck:
         ln.append(ln.makeelement(qn("a:tailEnd"), {"type": "triangle", "w": "med", "len": "med"}))
 
     @staticmethod
-    def notes(slide, text: str) -> None:
+    def notes(slide, text: str, script: str = "") -> None:
+        """ノート欄に書く。発表原稿があれば一覧の後ろに【発表原稿】として追記する."""
+        if script:
+            text = f"{text}\n\n【発表原稿】\n{script}" if text else f"【発表原稿】\n{script}"
         slide.notes_slide.notes_text_frame.text = text
 
     # --- スライド ----------------------------------------------------
@@ -755,7 +775,7 @@ class Deck:
                 sub_ph.text_frame.text = "\n".join(l for l in sub_lines if l)
             # 動画情報はノートへ (テンプレートの表紙デザインを崩さない)
             self.notes(slide, f"動画: {info.path.name}\n長さ: {fmt_time(info.duration)}\n"
-                              f"作成日: {_dt.date.today():%Y-%m-%d}")
+                              f"作成日: {_dt.date.today():%Y-%m-%d}", story.script)
             return
 
         # テンプレート無し: 自前で描画
@@ -775,6 +795,8 @@ class Deck:
         if thumb is not None:
             self.picture(slide, thumb, Inches(7.6), Inches(3.3), Inches(5.2), Inches(3.6),
                          max_px=1280)
+        if story.script:
+            self.notes(slide, "", story.script)
 
     def overview(self, items: list[Item]):
         per_page = 24
@@ -873,7 +895,7 @@ class Deck:
         self.notes(slide, "\n".join(
             f"[{first_number + k}] {fmt_time(it.start)}–{fmt_time(it.end)} {it.title}"
             + (f"\n    {it.description}" if it.description else "")
-            for k, it in enumerate(spec.items)))
+            for k, it in enumerate(spec.items)), spec.script)
 
     def save(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
