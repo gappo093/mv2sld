@@ -146,7 +146,7 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
                 {"time": 2, "start": 0, "end": 4, "title": "赤い画面", "description": "説明1"},
                 {"time": 6, "start": 4, "end": 8, "title": "緑の画面", "description": "説明2"}]},
             {"title": "後半", "items": [
-                {"time": 10, "start": 8, "end": 12, "title": "青い画面", "description": ""},
+                {"time": 10, "start": 8, "end": 12, "title": "青い画面", "description": "説明3"},
                 {"time": 14, "start": 12, "end": 16, "title": "白い画面", "description": ""},
                 {"time": 18, "start": 16, "end": 20, "title": "黒い画面", "description": ""},
                 {"time": 19, "start": 16, "end": 20, "title": "最後の画面", "description": ""}]},
@@ -168,6 +168,9 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
     # 静止画の下の説明文は 18pt
     desc = next(sh for sh in slides[1].shapes if sh.has_text_frame and sh.text_frame.text == "説明1")
     assert desc.text_frame.paragraphs[0].runs[0].font.size.pt == 18
+    # 4 枚配置のスライドでは 12pt
+    desc4 = next(sh for sh in slides[2].shapes if sh.has_text_frame and sh.text_frame.text == "説明3")
+    assert desc4.text_frame.paragraphs[0].runs[0].font.size.pt == 12
     # 静止画のタイトルは 18〜22pt
     for s in slides[1:]:
         for sh in s.shapes:

@@ -433,7 +433,7 @@ def ai_prompt(video_name: str, n: int, per_slide: int, extra: str | None) -> str
 - 静止画は時系列順に使い、各シーンは 1 回までしか使わないでください。内容がほぼ重複するシーンは省いて構いません。
 - slides[].title: そのスライドで伝えたいこと（30 文字以内、体言止めまたは簡潔な文）。
 - items[].title: その静止画で何が起きているか（20 文字以内）。
-- items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 45 文字以内で（スライドでは 18pt で表示します）。
+- items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 45 文字以内で。
 - title / subtitle: 動画全体の内容が分かる表紙のタイトルとサブタイトル。
 - 画面に書かれていないことを推測で断定しないでください。すべて日本語で書いてください。
 """ + (f"\n補足情報: {extra}\n" if extra else "")
@@ -508,9 +508,10 @@ SLIDE_H_169 = Inches(7.5)
 # 静止画のタイトルの文字サイズ (1 スライドの枚数ごと)。18〜22pt
 ITEM_TITLE_PT = {1: 22, 2: 22, 3: 18, 4: 18}
 ITEM_TITLE_MIN_PT = 18
-# 静止画の下の説明文: 基本 18pt。収まらないときだけ段階的に縮める
-DESC_PT_STEPS = (18, 16, 14)
-DESC_MAX_LINES = {1: 3, 2: 2}  # 横並び (1 行) / 2×2 (2 行) のときの最大行数
+# 静止画の下の説明文の文字サイズ (左が基本。収まらないときだけ段階的に縮める)
+#   rows=1: 2 枚の横並び → 18pt / rows=2: 4 枚の 2×2 → 12pt (画像を大きく保つため)
+DESC_PT_STEPS = {1: (18, 16, 14), 2: (12, 11, 10)}
+DESC_MAX_LINES = {1: 3, 2: 2}  # 1 枚あたりの説明文の最大行数
 
 
 def _text_units(text: str) -> float:
@@ -774,7 +775,7 @@ class Deck:
     def story_slide(self, spec: SlideSpec, first_number: int):
         """上部にタイトル、本文に静止画 2 枚 (横並び) または 4 枚 (2×2) を配置する.
 
-        各静止画の上に番号・タイトル (18〜22pt)・時刻、下に説明文 (基本 18pt) を置く。
+        各静止画の上に番号・タイトル (18〜22pt)・時刻、下に説明文 (2 枚: 18pt / 4 枚: 12pt) を置く。
         """
         slide, left, top, width, height = self.new_content_slide(spec.title)
         n = len(spec.items)
@@ -791,14 +792,15 @@ class Deck:
 
         # 説明文の文字サイズ: 基本 18pt。長くて収まらないときだけ 16pt → 14pt に縮める
         max_lines = DESC_MAX_LINES[rows]
-        desc_pt, lines = DESC_PT_STEPS[-1], 1
-        for pt_ in DESC_PT_STEPS:
+        steps = DESC_PT_STEPS[rows]
+        desc_pt, lines = steps[-1], 1
+        for pt_ in steps:
             lines = max((_count_lines(it.description, pt_, cw) for it in spec.items), default=1)
             if lines <= max_lines:
                 desc_pt = pt_
                 break
         else:
-            desc_pt = DESC_PT_STEPS[-1]
+            desc_pt = steps[-1]
         has_desc = any(it.description for it in spec.items)
         desc_h = (Pt(desc_pt) * 1.3 * lines + Inches(0.1)) if has_desc else 0
         ih = ch - title_h - Inches(0.05) - Inches(0.06) - desc_h
