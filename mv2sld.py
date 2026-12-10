@@ -433,7 +433,7 @@ def ai_prompt(video_name: str, n: int, per_slide: int, extra: str | None) -> str
 - 静止画は時系列順に使い、各シーンは 1 回までしか使わないでください。内容がほぼ重複するシーンは省いて構いません。
 - slides[].title: そのスライドで伝えたいこと（30 文字以内、体言止めまたは簡潔な文）。
 - items[].title: その静止画で何が起きているか（20 文字以内）。
-- items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 60 文字以内で。
+- items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 45 文字以内で（スライドでは 18pt で表示します）。
 - title / subtitle: 動画全体の内容が分かる表紙のタイトルとサブタイトル。
 - 画面に書かれていないことを推測で断定しないでください。すべて日本語で書いてください。
 """ + (f"\n補足情報: {extra}\n" if extra else "")
@@ -508,6 +508,23 @@ SLIDE_H_169 = Inches(7.5)
 # 静止画のタイトルの文字サイズ (1 スライドの枚数ごと)。18〜22pt
 ITEM_TITLE_PT = {1: 22, 2: 22, 3: 18, 4: 18}
 ITEM_TITLE_MIN_PT = 18
+# 静止画の下の説明文: 基本 18pt。収まらないときだけ段階的に縮める
+DESC_PT_STEPS = (18, 16, 14)
+DESC_MAX_LINES = {1: 3, 2: 2}  # 横並び (1 行) / 2×2 (2 行) のときの最大行数
+
+
+def _text_units(text: str) -> float:
+    """全角 1・半角 0.55 として文字幅を見積もる."""
+    return sum(0.55 if ord(ch) < 0x2E80 else 1.0 for ch in text)
+
+
+def _count_lines(text: str, size_pt: float, width_emu) -> int:
+    """width_emu の枠に size_pt の文字で text を書いたときのおおよその行数."""
+    if not text:
+        return 0
+    per_line = max(1.0, (Emu(int(width_emu)).pt - 8) / size_pt)
+    return sum(max(1, -(-int(_text_units(p) * 100) // int(per_line * 100)))
+               for p in text.split("\n"))
 
 
 def _set_font(run, size: float | None, *, bold=None, color=None, name=None) -> None:
@@ -755,24 +772,38 @@ class Deck:
                           color=C_SUB, align=PP_ALIGN.CENTER)
 
     def story_slide(self, spec: SlideSpec, first_number: int):
-        """上部にタイトル、本文に静止画 2〜4 枚 (各画像にタイトル) を配置する."""
+        """上部にタイトル、本文に静止画 2 枚 (横並び) または 4 枚 (2×2) を配置する.
+
+        各静止画の上に番号・タイトル (18〜22pt)・時刻、下に説明文 (基本 18pt) を置く。
+        """
         slide, left, top, width, height = self.new_content_slide(spec.title)
         n = len(spec.items)
         cols, rows = (2, 1) if n <= 2 else (2, 2)  # 2 枚: 横並び / 4 枚: 2×2
         size = ITEM_TITLE_PT.get(n, ITEM_TITLE_MIN_PT)
-        gap_x = Inches(0.5) if rows == 1 and cols > 1 else Inches(0.3)
-        gap_y = Inches(0.2)
+        gap_x = Inches(0.5) if rows == 1 else Inches(0.3)
+        gap_y = Inches(0.15)
         cw = (width - gap_x * (cols - 1)) / cols
         ch = (height - gap_y * (rows - 1)) / rows
         title_h = Pt(size) * 1.5
         badge = Pt(size) * 1.15
-        side_desc = rows == 2  # 2×2 のときは説明を画像の右に置き、画像を大きく保つ
-        desc_pt = 12 if side_desc else 14
+        time_w = Inches(1.15)
         max_px = 1600 if rows == 1 else 1100
-        desc_h = Inches(0.95)
+
+        # 説明文の文字サイズ: 基本 18pt。長くて収まらないときだけ 16pt → 14pt に縮める
+        max_lines = DESC_MAX_LINES[rows]
+        desc_pt, lines = DESC_PT_STEPS[-1], 1
+        for pt_ in DESC_PT_STEPS:
+            lines = max((_count_lines(it.description, pt_, cw) for it in spec.items), default=1)
+            if lines <= max_lines:
+                desc_pt = pt_
+                break
+        else:
+            desc_pt = DESC_PT_STEPS[-1]
+        has_desc = any(it.description for it in spec.items)
+        desc_h = (Pt(desc_pt) * 1.3 * lines + Inches(0.1)) if has_desc else 0
+        ih = ch - title_h - Inches(0.05) - Inches(0.06) - desc_h
 
         if rows == 1:  # 横 1 列のときは、画像の高さに合わせて上下中央に寄せる
-            ih = ch - title_h - Inches(0.05) - desc_h
             ph_max = max((min(cw / it.image.shape[1], ih / it.image.shape[0]) * it.image.shape[0]
                           for it in spec.items if it.image is not None), default=ih)
             block = title_h + Inches(0.05) + ph_max + Inches(0.06) + desc_h
@@ -783,49 +814,36 @@ class Deck:
             r, c = divmod(k, cols)
             x = left + (cw + gap_x) * c
             y = top + (ch + gap_y) * r
-            # 静止画のタイトル (番号バッジ + タイトル)
+            # 静止画のタイトル行: 番号バッジ + タイトル + 時刻 (右端)
             self.badge(slide, x, y + (title_h - badge) / 2, first_number + k, badge)
             tx = x + badge + Inches(0.08)
-            tw = cw - badge - Inches(0.08)
+            tw = cw - badge - Inches(0.08) - time_w
             t_size = size
             if it.title:  # 長いタイトルは 18pt まで縮めて 1 行に収める
-                fit = int(Emu(int(tw)).pt / (len(it.title) * 1.0))
+                fit = int(Emu(int(tw)).pt / max(_text_units(it.title), 1))
                 t_size = max(ITEM_TITLE_MIN_PT, min(size, fit))
-            self.text(slide, tx, y, tw, title_h, it.title or fmt_time(it.start), t_size,
-                      bold=True, color=C_TEXT, anchor=MSO_ANCHOR.MIDDLE)
+            self.text(slide, tx, y, tw, title_h, it.title or f"シーン {first_number + k}",
+                      t_size, bold=True, color=C_TEXT, anchor=MSO_ANCHOR.MIDDLE)
+            self.text(slide, x + cw - time_w, y, time_w, title_h,
+                      f"{fmt_time(it.start)}–{fmt_time(it.end)}", 10, color=C_SUB,
+                      align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
+            # 静止画
             iy = y + title_h + Inches(0.05)
-            time_txt = f"{fmt_time(it.start)}–{fmt_time(it.end)}"
-            if side_desc:
-                ih = ch - title_h - Inches(0.05)
-                iw = cw * 0.68
-                if it.image is not None:
-                    pl, pt, pw, ph = self.picture(slide, it.image, x, iy, iw, ih,
-                                                  max_px=max_px, align_left=True)
-                else:
-                    pl, pt, pw, ph = int(x), int(iy), int(iw), int(ih)
-                dx = pl + pw + Inches(0.12)
-                box = self.text(slide, dx, pt, x + cw - dx, ph,
-                                (it.description + "\n" if it.description else "") + time_txt,
-                                desc_pt, color=C_SUB)
+            if it.image is not None:
+                pl, pt, pw, ph = self.picture(slide, it.image, x, iy, cw, ih, max_px=max_px,
+                                              align_left=rows == 2)
             else:
-                ih = ch - title_h - Inches(0.05) - desc_h
-                if it.image is not None:
-                    pl, pt, pw, ph = self.picture(slide, it.image, x, iy, cw, ih, max_px=max_px)
-                else:
-                    pl, pt, pw, ph = int(x), int(iy), int(cw), int(ih)
-                box = self.text(slide, pl, pt + ph + Inches(0.06), pw, desc_h,
-                                (it.description + "\n" if it.description else "") + time_txt,
-                                desc_pt, color=C_SUB)
-            for r in box.text_frame.paragraphs[-1].runs:  # 最終行の時刻は小さめに
-                r.font.size = Pt(10)
+                pl, pt, pw, ph = int(x), int(iy), int(cw), int(ih)
+            # 静止画の下の説明文
+            if it.description:
+                self.text(slide, x, pt + ph + Inches(0.06), cw, desc_h, it.description,
+                          desc_pt, color=C_TEXT)
             placed.append((pl, pt, pw, ph))
 
         if rows == 1:  # 横並びのときはストーリーの流れを矢印で示す
-            for k in range(len(placed) - 1):
-                l1, t1, w1, h1 = placed[k]
-                l2 = placed[k + 1][0]
-                if l2 - (l1 + w1) > Inches(0.25):
-                    self.arrow(slide, l1 + w1 + Inches(0.06), t1 + h1 / 2, l2 - Inches(0.06))
+            l1, t1, w1, h1 = placed[0]
+            if len(placed) > 1 and placed[1][0] - (l1 + w1) > Inches(0.25):
+                self.arrow(slide, l1 + w1 + Inches(0.06), t1 + h1 / 2, placed[1][0] - Inches(0.06))
 
         self.notes(slide, "\n".join(
             f"[{first_number + k}] {fmt_time(it.start)}–{fmt_time(it.end)} {it.title}"

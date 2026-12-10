@@ -165,6 +165,9 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
     assert [_picture_count(s) for s in slides[1:]] == [2, 4]
     texts = [sh.text_frame.text for sh in slides[1].shapes if sh.has_text_frame]
     assert "赤い画面" in texts
+    # 静止画の下の説明文は 18pt
+    desc = next(sh for sh in slides[1].shapes if sh.has_text_frame and sh.text_frame.text == "説明1")
+    assert desc.text_frame.paragraphs[0].runs[0].font.size.pt == 18
     # 静止画のタイトルは 18〜22pt
     for s in slides[1:]:
         for sh in s.shapes:
