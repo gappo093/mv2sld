@@ -251,7 +251,7 @@ def encode_jpeg(img: np.ndarray, max_w: int, quality: int) -> bytes:
 # }
 # time は静止画として切り出す時刻 (秒)。--story で読み込むとこの時刻のフレームを使う.
 
-MIN_PER_SLIDE, MAX_PER_SLIDE = 2, 4
+SLIDE_LAYOUTS = (2, 4)  # 1 スライドの静止画は 2 枚 (横並び) か 4 枚 (2×2)
 
 
 @dataclass
@@ -311,19 +311,33 @@ def _scene_item(sc: Scene, title: str = "", description: str = "") -> Item:
                 title=title, description=description, image=sc.image)
 
 
-def balanced_chunks(n: int, per: int) -> list[int]:
-    """n 個を 1 グループ最大 per 個、できるだけ均等に分けたときの各グループの個数."""
+def even_chunks(n: int, per: int) -> list[int]:
+    """n 枚を 1 スライド per 枚 (2 または 4) ずつに分けたときの各スライドの枚数.
+
+    n が偶数なら 4 枚と 2 枚だけで分けられる (例: 10 → [4, 4, 2])。
+    """
     if n <= 0:
         return []
-    k = -(-n // per)
-    base, extra = divmod(n, k)
-    return [base + (1 if i < extra else 0) for i in range(k)]
+    sizes = [per] * (n // per)
+    rest = n % per
+    if rest:
+        sizes.append(rest)
+    return sizes
+
+
+def make_even(scenes: list[Scene]) -> list[Scene]:
+    """シーン数が奇数なら、変化量の最も小さいシーンを 1 つ省いて偶数にする (先頭は残す)."""
+    if len(scenes) % 2 == 0 or len(scenes) < 3:
+        return scenes
+    drop = min(range(1, len(scenes)), key=lambda i: scenes[i].score)
+    return scenes[:drop] + scenes[drop + 1:]
 
 
 def auto_story(scenes: list[Scene], title: str, per_slide: int) -> Story:
-    """画像の内容を使わず、時系列で均等にまとめた基本のストーリー."""
+    """画像の内容を使わず、時系列で 2 枚または 4 枚ずつまとめた基本のストーリー."""
+    scenes = make_even(scenes)
     slides, pos = [], 0
-    for size in balanced_chunks(len(scenes), per_slide):
+    for size in even_chunks(len(scenes), per_slide):
         chunk = scenes[pos:pos + size]
         a, b = pos + 1, pos + size
         slides.append(SlideSpec(
@@ -334,11 +348,12 @@ def auto_story(scenes: list[Scene], title: str, per_slide: int) -> Story:
     return Story(title=title, subtitle="", slides=slides)
 
 
-def normalize_story(story: Story, per_slide: int) -> Story:
-    """1 スライドの枚数を 2〜per_slide に収める.
+def normalize_story(story: Story, per_slide: int, log=None) -> Story:
+    """1 スライドの枚数をできるだけ 2 枚または 4 枚 (per_slide 以下) にそろえる.
 
-    多すぎれば分割し、1 枚だけのスライドは隣と統合する。統合先が per_slide を
-    超える場合も MAX_PER_SLIDE (4 枚) までは許容する (2〜4 枚の範囲を優先)。
+    多すぎるスライドは分割し、1 枚・3 枚のスライドは隣の 1 枚・3 枚のスライドと
+    組み合わせて偶数にする。それでも奇数のスライドは、2 枚または 4 枚の枠に
+    空きを残して配置し、警告を出す。
     """
     out: list[SlideSpec] = []
     for s in story.slides:
@@ -346,24 +361,23 @@ def normalize_story(story: Story, per_slide: int) -> Story:
             out.append(s)
             continue
         pos = 0
-        sizes = balanced_chunks(len(s.items), per_slide)
+        sizes = even_chunks(len(s.items), per_slide)
         for k, size in enumerate(sizes):
             suffix = f"（{k + 1}/{len(sizes)}）"
             out.append(SlideSpec(s.title + suffix, s.items[pos:pos + size]))
             pos += size
     i = 0
-    while i < len(out):
-        if len(out[i].items) < MIN_PER_SLIDE and len(out) > 1:
-            if i > 0 and len(out[i - 1].items) < MAX_PER_SLIDE:
-                out[i - 1].items.extend(out[i].items)
-                del out[i]
-                continue
-            if i + 1 < len(out) and len(out[i + 1].items) < MAX_PER_SLIDE:
-                out[i + 1].items[:0] = out[i].items
-                out[i + 1].title = out[i].title
-                del out[i]
-                continue
+    while i < len(out) - 1:  # 隣り合う奇数枚のスライドを統合して偶数にする
+        a, b = len(out[i].items), len(out[i + 1].items)
+        if a % 2 and b % 2 and a + b <= per_slide:
+            out[i].items.extend(out[i + 1].items)
+            del out[i + 1]
         i += 1
+    if log:
+        for k, s in enumerate(out, 2):
+            if len(s.items) % 2:
+                log(f"  注意: 「{s.title}」は {len(s.items)} 枚のため、"
+                    f"{2 if len(s.items) < 2 else 4} 枚分の枠に空きを残して配置します")
     story.slides = out
     return story
 
@@ -415,7 +429,7 @@ def ai_prompt(video_name: str, n: int, per_slide: int, extra: str | None) -> str
 内容の流れ（ストーリー）が伝わる PowerPoint スライドの構成を作ってください。
 
 構成のルール:
-- 1 枚のスライドに静止画を {MIN_PER_SLIDE}〜{per_slide} 枚配置します。話のまとまり（段階・操作のステップ）ごとにスライドを分けてください。
+- 1 枚のスライドに静止画を必ず 2 枚または 4 枚配置します（{'2 枚のみ' if per_slide == 2 else '3 枚や 1 枚は不可'}）。話のまとまり（段階・操作のステップ）ごとにスライドを分け、枚数を合わせるために重要度の低いシーンを省いて構いません。
 - 静止画は時系列順に使い、各シーンは 1 回までしか使わないでください。内容がほぼ重複するシーンは省いて構いません。
 - slides[].title: そのスライドで伝えたいこと（30 文字以内、体言止めまたは簡潔な文）。
 - items[].title: その静止画で何が起きているか（20 文字以内）。
@@ -492,7 +506,7 @@ SLIDE_W_169 = Inches(13.333)
 SLIDE_H_169 = Inches(7.5)
 
 # 静止画のタイトルの文字サイズ (1 スライドの枚数ごと)。18〜22pt
-ITEM_TITLE_PT = {1: 22, 2: 22, 3: 20, 4: 18}
+ITEM_TITLE_PT = {1: 22, 2: 22, 3: 18, 4: 18}
 ITEM_TITLE_MIN_PT = 18
 
 
@@ -744,7 +758,7 @@ class Deck:
         """上部にタイトル、本文に静止画 2〜4 枚 (各画像にタイトル) を配置する."""
         slide, left, top, width, height = self.new_content_slide(spec.title)
         n = len(spec.items)
-        cols, rows = {1: (1, 1), 2: (2, 1), 3: (3, 1)}.get(n, (2, 2))
+        cols, rows = (2, 1) if n <= 2 else (2, 2)  # 2 枚: 横並び / 4 枚: 2×2
         size = ITEM_TITLE_PT.get(n, ITEM_TITLE_MIN_PT)
         gap_x = Inches(0.5) if rows == 1 and cols > 1 else Inches(0.3)
         gap_y = Inches(0.2)
@@ -754,8 +768,8 @@ class Deck:
         badge = Pt(size) * 1.15
         side_desc = rows == 2  # 2×2 のときは説明を画像の右に置き、画像を大きく保つ
         desc_pt = 12 if side_desc else 14
-        max_px = 1600 if n <= 2 else 1100
-        desc_h = Inches(0.95) if n <= 3 else Inches(0.6)
+        max_px = 1600 if rows == 1 else 1100
+        desc_h = Inches(0.95)
 
         if rows == 1:  # 横 1 列のときは、画像の高さに合わせて上下中央に寄せる
             ih = ch - title_h - Inches(0.05) - desc_h
@@ -853,8 +867,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("スライド構成")
     g.add_argument("--template", type=Path,
                    help="テンプレートの .pptx (フォルダを指定するとその中の最初の .pptx)")
-    g.add_argument("--per-slide", type=int, choices=[2, 3, 4], default=4,
-                   help="1 スライドに配置する静止画の最大枚数 (2〜4、既定: 4)")
+    g.add_argument("--per-slide", type=int, choices=list(SLIDE_LAYOUTS), default=4,
+                   help="1 スライドの静止画の最大枚数。2: 2 枚ずつ / 4: 4 枚と 2 枚 (既定: 4)")
     g.add_argument("--ai", action="store_true",
                    help="Claude で静止画の内容を読み取り、ストーリーとタイトルを構成する")
     g.add_argument("--ai-model", default=AI_MODEL, help=f"--ai で使うモデル (既定: {AI_MODEL})")
@@ -945,7 +959,7 @@ def process(video: Path, out: Path, args, template: Path | None) -> Path:
     if args.title and not multiple:
         story.title = args.title
     story.title = story.title or video.stem
-    story = normalize_story(story, args.per_slide)
+    story = normalize_story(story, args.per_slide, log=log)
 
     story_path = args.save_story
     if story_path and multiple:

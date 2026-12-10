@@ -81,26 +81,33 @@ def test_interval_scenes():
 
 
 @pytest.mark.parametrize("n,per,expected", [
-    (5, 4, [3, 2]), (8, 4, [4, 4]), (9, 4, [3, 3, 3]), (23, 4, [4, 4, 4, 4, 4, 3]), (7, 2, [2, 2, 2, 1]),
+    (4, 4, [4]), (6, 4, [4, 2]), (10, 4, [4, 4, 2]), (16, 4, [4, 4, 4, 4]), (6, 2, [2, 2, 2]),
 ])
-def test_balanced_chunks(n, per, expected):
-    assert mv2sld.balanced_chunks(n, per) == expected
+def test_even_chunks(n, per, expected):
+    assert mv2sld.even_chunks(n, per) == expected
+
+
+def test_make_even_drops_least_changed_scene():
+    scenes = [mv2sld.Scene(start=i, end=i + 1, frame_time=i, score=s)
+              for i, s in enumerate([1.0, 0.5, 0.1, 0.9, 0.7])]
+    kept = mv2sld.make_even(scenes)
+    assert len(kept) == 4
+    assert [s.score for s in kept] == [1.0, 0.5, 0.9, 0.7]
 
 
 def _items(n):
     return [mv2sld.Item(time=i, start=i, end=i + 1, title=f"t{i}") for i in range(n)]
 
 
-def test_normalize_story_splits_and_merges():
+def test_normalize_story_makes_even_slides():
     story = mv2sld.Story("T", "", [
         mv2sld.SlideSpec("多すぎ", _items(6)),
         mv2sld.SlideSpec("1枚だけ", _items(1)),
+        mv2sld.SlideSpec("3枚", _items(3)),
         mv2sld.SlideSpec("ちょうど", _items(2)),
     ])
     out = mv2sld.normalize_story(story, 4)
-    sizes = [len(s.items) for s in out.slides]
-    assert all(2 <= k <= 4 for k in sizes)
-    assert sum(sizes) == 9
+    assert [len(s.items) for s in out.slides] == [4, 2, 4, 2]
 
 
 def test_story_json_roundtrip():
@@ -114,7 +121,7 @@ def _picture_count(slide):
     return sum(1 for sh in slide.shapes if sh.shape_type == 13)  # PICTURE
 
 
-@pytest.mark.parametrize("per", [2, 3, 4])
+@pytest.mark.parametrize("per", [2, 4])
 def test_cli_creates_pptx(video: Path, tmp_path: Path, per: int):
     out = tmp_path / "out.pptx"
     frames = tmp_path / "frames"
@@ -123,11 +130,11 @@ def test_cli_creates_pptx(video: Path, tmp_path: Path, per: int):
     assert rc == 0 and out.exists()
     prs = Presentation(str(out))
     slides = list(prs.slides)
-    # 表紙 + 詳細スライド (各 2〜4 枚、基本は per 枚以下)
+    # 表紙 + 詳細スライド。5 シーンは偶数にそろえるため 1 つ省かれ、各スライド 2 枚か 4 枚
     counts = [_picture_count(s) for s in slides[1:]]
-    assert sum(counts) == len(SEGMENTS)
-    assert all(2 <= c <= max(per, 3) for c in counts)
-    assert len(list(frames.glob("*.jpg"))) == len(SEGMENTS)
+    assert sum(counts) == len(SEGMENTS) - 1
+    assert all(c in (2, 4) and c <= per for c in counts)
+    assert len(list(frames.glob("*.jpg"))) == len(SEGMENTS) - 1
 
 
 def test_template_and_story(video: Path, template: Path, tmp_path: Path):
@@ -141,7 +148,8 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
             {"title": "後半", "items": [
                 {"time": 10, "start": 8, "end": 12, "title": "青い画面", "description": ""},
                 {"time": 14, "start": 12, "end": 16, "title": "白い画面", "description": ""},
-                {"time": 18, "start": 16, "end": 20, "title": "黒い画面", "description": ""}]},
+                {"time": 18, "start": 16, "end": 20, "title": "黒い画面", "description": ""},
+                {"time": 19, "start": 16, "end": 20, "title": "最後の画面", "description": ""}]},
         ]}, ensure_ascii=False), encoding="utf-8")
     out = tmp_path / "out.pptx"
     rc = mv2sld.main([str(video), "-o", str(out), "--template", str(template.parent),
@@ -154,14 +162,14 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
     assert "テスト研究室" in slides[0].placeholders[1].text_frame.text  # 所属を引き継ぐ
     assert slides[1].shapes.title.text == "前半"
     assert slides[2].shapes.title.text == "後半"
-    assert [_picture_count(s) for s in slides[1:]] == [2, 3]
+    assert [_picture_count(s) for s in slides[1:]] == [2, 4]
     texts = [sh.text_frame.text for sh in slides[1].shapes if sh.has_text_frame]
     assert "赤い画面" in texts
     # 静止画のタイトルは 18〜22pt
     for s in slides[1:]:
         for sh in s.shapes:
             if sh.has_text_frame and sh.text_frame.text in {"赤い画面", "緑の画面", "青い画面",
-                                                             "白い画面", "黒い画面"}:
+                                                             "白い画面", "黒い画面", "最後の画面"}:
                 size = sh.text_frame.paragraphs[0].runs[0].font.size.pt
                 assert 18 <= size <= 22
 
