@@ -185,11 +185,12 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
                                                              "白い画面", "黒い画面", "最後の画面"}:
                 size = sh.text_frame.paragraphs[0].runs[0].font.size.pt
                 assert 18 <= size <= 22
-    # ノート欄: 静止画の一覧を残し、その後ろに発表原稿を追記する (句読点も統一)
+    # ノート欄: 先頭に発表原稿、その後ろに静止画の一覧 (出典メモ) を置く (句読点も統一)
     notes = [s.notes_slide.notes_text_frame.text for s in slides]
-    assert notes[0].startswith("動画:") and notes[0].endswith("【発表原稿】\n表紙の原稿，です．")
-    assert notes[1].startswith("[1] ") and "説明1" in notes[1]
-    assert notes[1].endswith("\n\n【発表原稿】\n前半の原稿です．")
+    assert notes[0].startswith("【発表原稿】\n表紙の原稿，です．\n\n【出典メモ】\n動画:")
+    assert notes[1].startswith("【発表原稿】\n前半の原稿です．\n\n【出典メモ】\n[1] ")
+    assert "説明1" in notes[1]
+    assert notes[2].startswith("[3] ")
     assert "【発表原稿】" not in notes[2]  # 原稿の無いスライドは一覧だけ
 
 

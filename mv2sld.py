@@ -250,7 +250,7 @@ def encode_jpeg(img: np.ndarray, max_w: int, quality: int) -> bytes:
 #   ]
 # }
 # time は静止画として切り出す時刻 (秒)。--story で読み込むとこの時刻のフレームを使う.
-# script (省略可) は発表原稿。ノート欄の静止画一覧の後ろに追記する.
+# script (省略可) は発表原稿。ノート欄の先頭に書き、静止画一覧 (出典メモ) はその後ろに置く.
 
 SLIDE_LAYOUTS = (2, 4)  # 1 スライドの静止画は 2 枚 (横並び) か 4 枚 (2×2)
 
@@ -713,9 +713,9 @@ class Deck:
 
     @staticmethod
     def notes(slide, text: str, script: str = "") -> None:
-        """ノート欄に書く。発表原稿があれば一覧の後ろに【発表原稿】として追記する."""
+        """ノート欄に書く。発表原稿があれば先頭に【発表原稿】、一覧はその後ろに【出典メモ】として置く."""
         if script:
-            text = f"{text}\n\n【発表原稿】\n{script}" if text else f"【発表原稿】\n{script}"
+            text = f"【発表原稿】\n{script}" + (f"\n\n【出典メモ】\n{text}" if text else "")
         slide.notes_slide.notes_text_frame.text = text
 
     # --- スライド ----------------------------------------------------
