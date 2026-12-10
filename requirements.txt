@@ -1,3 +1,5 @@
 opencv-python-headless>=4.8
 numpy>=1.24
 python-pptx>=0.6.22
+# --ai (Claude による画像の読み取り) を使う場合
+anthropic

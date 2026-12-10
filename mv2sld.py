@@ -2,16 +2,20 @@
 """mv2sld - 動画からシーンを切り出し、ストーリーが分かる PowerPoint スライドを生成する.
 
 使い方:
-    python mv2sld.py input.mp4                 # input.pptx を生成
-    python mv2sld.py a.mp4 b.mp4 -o out/       # 複数動画をまとめて処理
-    python mv2sld.py input.mp4 --layout 3x2 --max-scenes 30
-    python mv2sld.py input.mp4 --mode interval --interval 10
+    python mv2sld.py input.mp4                          # input.pptx を生成
+    python mv2sld.py input.mp4 --template template/     # テンプレートを使用
+    python mv2sld.py input.mp4 --ai                     # Claude で画像を読み取りストーリーを構成
+    python mv2sld.py input.mp4 --story input.story.json # 編集したストーリーから再生成
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import datetime as _dt
+import io
+import json
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,16 +24,16 @@ import cv2
 import numpy as np
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
 from pptx.util import Emu, Inches, Pt
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-# --------------------------------------------------------------------------
+# ==========================================================================
 # シーン検出
-# --------------------------------------------------------------------------
+# ==========================================================================
 
 ANALYSIS_SIZE = (160, 90)  # 解析用の縮小サイズ (幅, 高さ)
 PIXEL_DIFF = 25  # この輝度差を超えた画素を「変化した」とみなす
@@ -119,7 +123,6 @@ def _pick_stable(lo: int, hi: int, motion: list[float], still: float) -> int:
     for i in range(hi - 1, lo - 1, -1):
         if motion[i] <= still and (i + 1 >= len(motion) or motion[i + 1] <= still):
             return i
-    # 静止フレームが無ければ動きが最小のもの
     return min(range(lo, hi), key=lambda i: motion[i])
 
 
@@ -151,11 +154,11 @@ def detect_scenes(times: list[float], smalls: list[np.ndarray], *,
             ref = smalls[i]
             pending = None
 
-    # 2) 代表フレーム同士がほぼ同じ隣接シーンは統合 (A→B→A のような往復操作対策)
     def rep(j: int) -> int:
         e = bounds + [n]
         return _pick_stable(e[j], e[j + 1], motion, still)
 
+    # 2) 代表フレーム同士がほぼ同じ隣接シーンは統合 (A→B→A のような往復操作対策)
     j = 1
     while j < len(bounds):
         if _change_ratio(smalls[rep(j - 1)], smalls[rep(j)]) < threshold / 2:
@@ -182,11 +185,10 @@ def detect_scenes(times: list[float], smalls: list[np.ndarray], *,
     edges = bounds + [n]
     for j in range(len(bounds)):
         lo, hi = edges[j], edges[j + 1]
-        pick = _pick_stable(lo, hi, motion, still)
         scenes.append(Scene(
             start=times[lo],
             end=times[hi] if hi < n else end_time,
-            frame_time=times[pick],
+            frame_time=times[_pick_stable(lo, hi, motion, still)],
             score=scores[j],
         ))
     return scenes
@@ -202,31 +204,19 @@ def interval_scenes(duration: float, interval: float) -> list[Scene]:
     return scenes
 
 
+def grab_frame(cap: cv2.VideoCapture, info: VideoInfo, t: float) -> np.ndarray | None:
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(t * info.fps)))
+    ok, frame = cap.read()
+    if not ok:  # 末尾付近のシーク失敗対策
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t - 0.5) * 1000)
+        ok, frame = cap.read()
+    return frame if ok else None
+
+
 def grab_frames(cap: cv2.VideoCapture, info: VideoInfo, scenes: list[Scene]) -> None:
     """代表フレームをフル解像度で取得して Scene.image に格納する."""
     for s in scenes:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(s.frame_time * info.fps)))
-        ok, frame = cap.read()
-        if not ok:  # 末尾付近のシーク失敗対策
-            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, s.frame_time - 0.5) * 1000)
-            ok, frame = cap.read()
-        s.image = frame if ok else None
-
-
-# --------------------------------------------------------------------------
-# PowerPoint 生成
-# --------------------------------------------------------------------------
-
-FONT = "Meiryo UI"
-C_TEXT = RGBColor(0x22, 0x22, 0x22)
-C_SUB = RGBColor(0x66, 0x66, 0x66)
-C_ACCENT = RGBColor(0x1F, 0x6F, 0xEB)
-C_LINE = RGBColor(0xC8, 0xCE, 0xD6)
-C_BG_BAR = RGBColor(0xE8, 0xEC, 0xF1)
-
-SLIDE_W = Inches(13.333)
-SLIDE_H = Inches(7.5)
-MARGIN = Inches(0.45)
+        s.image = grab_frame(cap, info, s.frame_time)
 
 
 def fmt_time(sec: float) -> str:
@@ -236,246 +226,620 @@ def fmt_time(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _set_font(run, size: float, *, bold=False, color=C_TEXT, name=FONT) -> None:
-    f = run.font
-    f.size = Pt(size)
-    f.bold = bold
-    f.color.rgb = color
-    f.name = name
-    rpr = run._r.get_or_add_rPr()  # 日本語 (East Asian) フォントも指定
-    ea = rpr.find(qn("a:ea"))
-    if ea is None:
-        ea = rpr.makeelement(qn("a:ea"), {})
-        rpr.append(ea)
-    ea.set("typeface", name)
-
-
-def add_text(slide, left, top, width, height, text: str, size: float, *,
-             bold=False, color=C_TEXT, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP):
-    box = slide.shapes.add_textbox(left, top, width, height)
-    tf = box.text_frame
-    tf.word_wrap = True
-    tf.vertical_anchor = anchor
-    tf.margin_left = tf.margin_right = Inches(0.05)
-    tf.margin_top = tf.margin_bottom = Inches(0.02)
-    for i, line in enumerate(text.split("\n")):
-        p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-        p.alignment = align
-        r = p.add_run()
-        r.text = line
-        _set_font(r, size, bold=bold, color=color)
-    return box
-
-
-def _encode(img: np.ndarray, max_w: int, quality: int) -> "io.BytesIO":
-    import io
+def encode_jpeg(img: np.ndarray, max_w: int, quality: int) -> bytes:
     h, w = img.shape[:2]
     if w > max_w:
         img = cv2.resize(img, (max_w, int(h * max_w / w)), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
         raise RuntimeError("画像のエンコードに失敗しました")
-    return io.BytesIO(buf.tobytes())
+    return buf.tobytes()
 
 
-def add_picture_fit(slide, img: np.ndarray, left, top, box_w, box_h, *,
-                    max_px: int, quality: int, border=True):
-    """アスペクト比を保って枠内に中央配置で画像を貼る. 実際の (left, top, w, h) を返す."""
-    h, w = img.shape[:2]
-    scale = min(box_w / w, box_h / h)
-    pw, ph = int(w * scale), int(h * scale)
-    pl, pt = int(left + (box_w - pw) / 2), int(top + (box_h - ph) / 2)
-    pic = slide.shapes.add_picture(_encode(img, max_px, quality), pl, pt, pw, ph)
-    if border:
-        pic.line.color.rgb = C_LINE
-        pic.line.width = Pt(0.75)
-    return pl, pt, pw, ph
+# ==========================================================================
+# ストーリー (スライド構成)
+# ==========================================================================
+#
+# ストーリーは JSON で保存・編集できる:
+# {
+#   "title": "表紙タイトル", "subtitle": "表紙サブタイトル",
+#   "slides": [
+#     {"title": "スライドのタイトル",
+#      "items": [{"time": 12.5, "start": 10.0, "end": 20.0,
+#                 "title": "静止画のタイトル", "description": "説明"}]}
+#   ]
+# }
+# time は静止画として切り出す時刻 (秒)。--story で読み込むとこの時刻のフレームを使う.
 
-
-def add_badge(slide, left, top, number: int, size=Inches(0.42)):
-    shp = slide.shapes.add_shape(MSO_SHAPE.OVAL, left, top, size, size)
-    shp.fill.solid()
-    shp.fill.fore_color.rgb = C_ACCENT
-    shp.line.fill.background()
-    shp.shadow.inherit = False
-    tf = shp.text_frame
-    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-    tf.vertical_anchor = MSO_ANCHOR.MIDDLE
-    p = tf.paragraphs[0]
-    p.alignment = PP_ALIGN.CENTER
-    r = p.add_run()
-    r.text = str(number)
-    _set_font(r, 13 if number < 100 else 10, bold=True, color=RGBColor(0xFF, 0xFF, 0xFF))
-
-
-def add_arrow(slide, x1, y1, x2, y2):
-    conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, x1, y1, x2, y2)
-    conn.line.color.rgb = C_ACCENT
-    conn.line.width = Pt(2.25)
-    ln = conn.line._get_or_add_ln()
-    tail = ln.makeelement(qn("a:tailEnd"), {"type": "triangle", "w": "med", "len": "med"})
-    ln.append(tail)
-    return conn
-
-
-def add_timeline(slide, scenes_all: list[Scene], highlight: range, duration: float,
-                 top=SLIDE_H - Inches(0.42)):
-    """スライド下部に動画全体のタイムラインを描き、このスライドの範囲を強調表示."""
-    left = MARGIN
-    width = SLIDE_W - MARGIN * 2
-    bar_h = Inches(0.1)
-    bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, left, top, width, bar_h)
-    bar.fill.solid()
-    bar.fill.fore_color.rgb = C_BG_BAR
-    bar.line.fill.background()
-    bar.shadow.inherit = False
-    if duration <= 0:
-        return
-    for i, s in enumerate(scenes_all):
-        x = left + int(width * s.start / duration)
-        w = max(Emu(Inches(0.03)), int(width * (s.end - s.start) / duration))
-        if i in highlight:
-            seg = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, x, top, w, bar_h)
-            seg.fill.solid()
-            seg.fill.fore_color.rgb = C_ACCENT
-            seg.line.fill.background()
-            seg.shadow.inherit = False
-    add_text(slide, left, top + bar_h, Inches(1), Inches(0.25), "00:00", 8, color=C_SUB)
-    add_text(slide, left + width - Inches(1), top + bar_h, Inches(1), Inches(0.25),
-             fmt_time(duration), 8, color=C_SUB, align=PP_ALIGN.RIGHT)
-
-
-def _notes(slide, text: str) -> None:
-    slide.notes_slide.notes_text_frame.text = text
+MIN_PER_SLIDE, MAX_PER_SLIDE = 2, 4
 
 
 @dataclass
-class DeckOptions:
-    cols: int = 2
-    rows: int = 2
-    title: str | None = None
-    overview: bool = True
-    img_px: int = 1600
-    quality: int = 85
+class Item:
+    time: float
+    start: float
+    end: float
+    title: str = ""
+    description: str = ""
+    image: np.ndarray | None = field(default=None, repr=False)
 
 
-def build_presentation(info: VideoInfo, scenes: list[Scene], opts: DeckOptions) -> Presentation:
-    prs = Presentation()
-    prs.slide_width, prs.slide_height = SLIDE_W, SLIDE_H
-    blank = prs.slide_layouts[6]
-    title = opts.title or info.path.stem
-    duration = info.duration
+@dataclass
+class SlideSpec:
+    title: str
+    items: list[Item]
 
-    # --- 表紙 -----------------------------------------------------------
-    s = prs.slides.add_slide(blank)
-    band = s.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, Inches(2.6), SLIDE_W, Inches(0.08))
-    band.fill.solid()
-    band.fill.fore_color.rgb = C_ACCENT
-    band.line.fill.background()
-    add_text(s, MARGIN, Inches(1.2), SLIDE_W - MARGIN * 2, Inches(1.3), title, 36,
-             bold=True, anchor=MSO_ANCHOR.BOTTOM)
-    meta = (f"動画: {info.path.name}\n"
-            f"長さ: {fmt_time(duration)}　/　{info.width}×{info.height}　/　{len(scenes)} シーン\n"
-            f"作成日: {_dt.date.today():%Y-%m-%d}")
-    add_text(s, MARGIN, Inches(2.9), SLIDE_W - MARGIN * 2, Inches(1.5), meta, 16, color=C_SUB)
-    if scenes and scenes[0].image is not None:
-        # 最後のシーン (= 結果) を表紙のサムネイルに
-        add_picture_fit(s, scenes[-1].image, Inches(7.8), Inches(3.9), Inches(5.0), Inches(3.1),
-                        max_px=1200, quality=opts.quality)
 
-    # --- 全体の流れ (サムネイル一覧) -----------------------------------
-    if opts.overview and scenes:
-        n = len(scenes)
+@dataclass
+class Story:
+    title: str
+    subtitle: str
+    slides: list[SlideSpec]
+
+    def to_json(self) -> str:
+        return json.dumps({
+            "title": self.title,
+            "subtitle": self.subtitle,
+            "slides": [{
+                "title": s.title,
+                "items": [{"time": round(i.time, 2), "start": round(i.start, 2),
+                           "end": round(i.end, 2), "title": i.title,
+                           "description": i.description} for i in s.items],
+            } for s in self.slides],
+        }, ensure_ascii=False, indent=2)
+
+    @classmethod
+    def from_json(cls, text: str) -> "Story":
+        d = json.loads(text)
+        slides = []
+        for s in d.get("slides", []):
+            items = [Item(time=float(i["time"]),
+                          start=float(i.get("start", i["time"])),
+                          end=float(i.get("end", i["time"])),
+                          title=i.get("title", ""),
+                          description=i.get("description", "")) for i in s.get("items", [])]
+            if items:
+                slides.append(SlideSpec(title=s.get("title", ""), items=items))
+        return cls(title=d.get("title", ""), subtitle=d.get("subtitle", ""), slides=slides)
+
+    def items(self) -> list[Item]:
+        return [i for s in self.slides for i in s.items]
+
+
+def _scene_item(sc: Scene, title: str = "", description: str = "") -> Item:
+    return Item(time=sc.frame_time, start=sc.start, end=sc.end,
+                title=title, description=description, image=sc.image)
+
+
+def balanced_chunks(n: int, per: int) -> list[int]:
+    """n 個を 1 グループ最大 per 個、できるだけ均等に分けたときの各グループの個数."""
+    if n <= 0:
+        return []
+    k = -(-n // per)
+    base, extra = divmod(n, k)
+    return [base + (1 if i < extra else 0) for i in range(k)]
+
+
+def auto_story(scenes: list[Scene], title: str, per_slide: int) -> Story:
+    """画像の内容を使わず、時系列で均等にまとめた基本のストーリー."""
+    slides, pos = [], 0
+    for size in balanced_chunks(len(scenes), per_slide):
+        chunk = scenes[pos:pos + size]
+        a, b = pos + 1, pos + size
+        slides.append(SlideSpec(
+            title=f"シーン {a}" if a == b else f"シーン {a}–{b}",
+            items=[_scene_item(sc, f"シーン {pos + k + 1}")
+                   for k, sc in enumerate(chunk)]))
+        pos += size
+    return Story(title=title, subtitle="", slides=slides)
+
+
+def normalize_story(story: Story, per_slide: int) -> Story:
+    """1 スライドの枚数を 2〜per_slide に収める.
+
+    多すぎれば分割し、1 枚だけのスライドは隣と統合する。統合先が per_slide を
+    超える場合も MAX_PER_SLIDE (4 枚) までは許容する (2〜4 枚の範囲を優先)。
+    """
+    out: list[SlideSpec] = []
+    for s in story.slides:
+        if len(s.items) <= per_slide:
+            out.append(s)
+            continue
+        pos = 0
+        sizes = balanced_chunks(len(s.items), per_slide)
+        for k, size in enumerate(sizes):
+            suffix = f"（{k + 1}/{len(sizes)}）"
+            out.append(SlideSpec(s.title + suffix, s.items[pos:pos + size]))
+            pos += size
+    i = 0
+    while i < len(out):
+        if len(out[i].items) < MIN_PER_SLIDE and len(out) > 1:
+            if i > 0 and len(out[i - 1].items) < MAX_PER_SLIDE:
+                out[i - 1].items.extend(out[i].items)
+                del out[i]
+                continue
+            if i + 1 < len(out) and len(out[i + 1].items) < MAX_PER_SLIDE:
+                out[i + 1].items[:0] = out[i].items
+                out[i + 1].title = out[i].title
+                del out[i]
+                continue
+        i += 1
+    story.slides = out
+    return story
+
+
+# --------------------------------------------------------------------------
+# Claude による画像の読み取りとストーリー構成
+# --------------------------------------------------------------------------
+
+AI_MODEL = "claude-opus-5-5"
+
+AI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "description": "表紙のタイトル"},
+        "subtitle": {"type": "string", "description": "表紙のサブタイトル (1 行)"},
+        "slides": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "スライドのタイトル"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "scene": {"type": "integer", "description": "シーン番号 (1 始まり)"},
+                                "title": {"type": "string", "description": "静止画のタイトル"},
+                                "description": {"type": "string", "description": "静止画の説明"},
+                            },
+                            "required": ["scene", "title", "description"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["title", "items"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["title", "subtitle", "slides"],
+    "additionalProperties": False,
+}
+
+
+def ai_prompt(video_name: str, n: int, per_slide: int, extra: str | None) -> str:
+    return f"""上の {n} 枚の画像は、動画「{video_name}」から場面の切り替わりごとに切り出した静止画です（時系列順）。
+画面に表示されている文字・図・操作内容を読み取り、この動画が何を説明・実演しているのかを理解したうえで、
+内容の流れ（ストーリー）が伝わる PowerPoint スライドの構成を作ってください。
+
+構成のルール:
+- 1 枚のスライドに静止画を {MIN_PER_SLIDE}〜{per_slide} 枚配置します。話のまとまり（段階・操作のステップ）ごとにスライドを分けてください。
+- 静止画は時系列順に使い、各シーンは 1 回までしか使わないでください。内容がほぼ重複するシーンは省いて構いません。
+- slides[].title: そのスライドで伝えたいこと（30 文字以内、体言止めまたは簡潔な文）。
+- items[].title: その静止画で何が起きているか（20 文字以内）。
+- items[].description: 画面から読み取れる具体的な内容（数値・項目名・操作結果など）を 60 文字以内で。
+- title / subtitle: 動画全体の内容が分かる表紙のタイトルとサブタイトル。
+- 画面に書かれていないことを推測で断定しないでください。すべて日本語で書いてください。
+""" + (f"\n補足情報: {extra}\n" if extra else "")
+
+
+def ai_story(scenes: list[Scene], video_name: str, per_slide: int, *,
+             model: str = AI_MODEL, extra: str | None = None, log=print) -> Story:
+    try:
+        import anthropic
+    except ImportError as e:
+        raise RuntimeError("--ai には anthropic パッケージが必要です: pip install anthropic") from e
+
+    content: list[dict] = []
+    for i, sc in enumerate(scenes, 1):
+        if sc.image is None:
+            continue
+        data = base64.standard_b64encode(encode_jpeg(sc.image, 1568, 80)).decode("ascii")
+        content.append({"type": "text",
+                        "text": f"シーン {i}（{fmt_time(sc.start)}–{fmt_time(sc.end)}）"})
+        content.append({"type": "image",
+                        "source": {"type": "base64", "media_type": "image/jpeg", "data": data}})
+    content.append({"type": "text", "text": ai_prompt(video_name, len(scenes), per_slide, extra)})
+
+    log(f"  Claude ({model}) で画像を読み取り中...")
+    client = anthropic.Anthropic()
+    with client.beta.messages.stream(
+        model=model,
+        max_tokens=32000,
+        betas=["server-side-fallback-2026-07-01"],
+        extra_body={"fallbacks": "default"},  # 拒否された場合はサーバー側で別モデルが応答
+        output_config={"effort": "high",
+                       "format": {"type": "json_schema", "schema": AI_SCHEMA}},
+        messages=[{"role": "user", "content": content}],
+    ) as stream:
+        msg = stream.get_final_message()
+    if msg.stop_reason == "refusal":
+        raise RuntimeError("Claude が応答を拒否しました")
+    if msg.stop_reason == "max_tokens":
+        raise RuntimeError("Claude の応答が長すぎて途中で切れました")
+    data = json.loads(next(b.text for b in msg.content if b.type == "text"))
+
+    used: set[int] = set()
+    slides = []
+    for s in data["slides"]:
+        items = []
+        for it in s["items"]:
+            k = int(it["scene"]) - 1
+            if 0 <= k < len(scenes) and k not in used:
+                used.add(k)
+                items.append(_scene_item(scenes[k], it["title"], it["description"]))
+        if items:
+            slides.append(SlideSpec(s["title"], items))
+    if not slides:
+        raise RuntimeError("Claude の応答からスライド構成を作れませんでした")
+    return Story(title=data["title"], subtitle=data["subtitle"], slides=slides)
+
+
+# ==========================================================================
+# PowerPoint 生成
+# ==========================================================================
+
+DEFAULT_FONT = "Meiryo UI"
+C_TEXT = RGBColor(0x22, 0x22, 0x22)
+C_SUB = RGBColor(0x59, 0x59, 0x59)
+C_ACCENT = RGBColor(0x00, 0x70, 0xC0)
+C_LINE = RGBColor(0xC8, 0xCE, 0xD6)
+C_WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+
+SLIDE_W_169 = Inches(13.333)
+SLIDE_H_169 = Inches(7.5)
+
+# 静止画のタイトルの文字サイズ (1 スライドの枚数ごと)。18〜22pt
+ITEM_TITLE_PT = {1: 22, 2: 22, 3: 20, 4: 18}
+ITEM_TITLE_MIN_PT = 18
+
+
+def _set_font(run, size: float | None, *, bold=None, color=None, name=None) -> None:
+    f = run.font
+    run._r.get_or_add_rPr().set("lang", "ja-JP")  # 日本語として禁則処理させる
+    if size is not None:
+        f.size = Pt(size)
+    if bold is not None:
+        f.bold = bold
+    if color is not None:
+        f.color.rgb = color
+    if name:
+        f.name = name
+        rpr = run._r.get_or_add_rPr()  # 日本語 (East Asian) フォントも指定
+        ea = rpr.find(qn("a:ea"))
+        if ea is None:
+            ea = rpr.makeelement(qn("a:ea"), {})
+            rpr.append(ea)
+        ea.set("typeface", name)
+
+
+def _japanese_line_break(paragraph) -> None:
+    """日本語の禁則処理 (句読点を行頭に置かない) と、英単語の途中で改行しない設定."""
+    ppr = paragraph._p.get_or_add_pPr()
+    ppr.set("eaLnBrk", "1")
+    ppr.set("hangingPunct", "1")
+    ppr.set("latinLnBrk", "0")
+
+
+class Deck:
+    """テンプレート (任意) を元にスライドを組み立てる."""
+
+    def __init__(self, template: Path | None, quality: int = 85, footer: str | None = None):
+        self.quality = quality
+        self.footer = footer  # None: テンプレートのまま / "": 消す / 文字列: 置き換え
+        self.templated = template is not None
+        self.font = None if self.templated else DEFAULT_FONT
+        self.extra_placeholders: list = []  # 日付・フッター・スライド番号 (テンプレートから複製)
+        self.cover_subtitle = ""
+        if template:
+            self.prs = Presentation(str(template))
+            self._absorb_template_slides()
+        else:
+            self.prs = Presentation()
+            self.prs.slide_width, self.prs.slide_height = SLIDE_W_169, SLIDE_H_169
+        self.W, self.H = self.prs.slide_width, self.prs.slide_height
+        self.cover_layout = self._find_layout(cover=True)
+        self.content_layout = self._find_layout(cover=False)
+
+    # --- テンプレート解析 ---------------------------------------------
+    def _absorb_template_slides(self) -> None:
+        """テンプレート内の既存スライドから表紙の副題と共通要素を取り込み、スライド自体は削除する."""
+        footer_types = {PP_PLACEHOLDER.DATE, PP_PLACEHOLDER.FOOTER, PP_PLACEHOLDER.SLIDE_NUMBER}
+        for slide in self.prs.slides:
+            phs = list(slide.placeholders)
+            types = {p.placeholder_format.type for p in phs}
+            if not self.cover_subtitle and PP_PLACEHOLDER.CENTER_TITLE in types:
+                for p in phs:
+                    if p.placeholder_format.type == PP_PLACEHOLDER.SUBTITLE and p.has_text_frame:
+                        self.cover_subtitle = p.text_frame.text.strip()
+            if not self.extra_placeholders and types & footer_types \
+                    and PP_PLACEHOLDER.CENTER_TITLE not in types:
+                self.extra_placeholders = [copy.deepcopy(p._element) for p in phs
+                                           if p.placeholder_format.type in footer_types]
+        sld_ids = self.prs.slides._sldIdLst
+        for sld_id in list(sld_ids):
+            self.prs.part.drop_rel(sld_id.rId)
+            sld_ids.remove(sld_id)
+
+    def _find_layout(self, cover: bool):
+        layouts = list(self.prs.slide_layouts)
+
+        def kinds(layout):
+            return {p.placeholder_format.type for p in layout.placeholders}
+
+        if not self.templated:
+            return layouts[6]  # 既定テンプレートは白紙に自前で描く
+        for lo in layouts:
+            k = kinds(lo)
+            if cover and PP_PLACEHOLDER.CENTER_TITLE in k:
+                return lo
+            if not cover and PP_PLACEHOLDER.TITLE in k and not k & {
+                    PP_PLACEHOLDER.OBJECT, PP_PLACEHOLDER.BODY, PP_PLACEHOLDER.PICTURE,
+                    PP_PLACEHOLDER.SUBTITLE}:
+                return lo
+        for lo in layouts:  # 「タイトルのみ」が無ければタイトル付きの何か
+            if PP_PLACEHOLDER.TITLE in kinds(lo):
+                return lo
+        return layouts[-1]
+
+    # --- 共通部品 -----------------------------------------------------
+    def text(self, slide, left, top, width, height, text: str, size: float, *,
+             bold=False, color=C_TEXT, align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, wrap=True):
+        box = slide.shapes.add_textbox(int(left), int(top), int(width), int(height))
+        tf = box.text_frame
+        tf.word_wrap = wrap
+        tf.vertical_anchor = anchor
+        tf.margin_left = tf.margin_right = Inches(0.04)
+        tf.margin_top = tf.margin_bottom = Inches(0.02)
+        for i, line in enumerate(text.split("\n")):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment = align
+            _japanese_line_break(p)
+            r = p.add_run()
+            r.text = line
+            _set_font(r, size, bold=bold, color=color, name=self.font)
+        return box
+
+    def picture(self, slide, img: np.ndarray, left, top, box_w, box_h, *, max_px: int,
+                align_left=False):
+        """アスペクト比を保って枠内に画像を貼る. 実際の (left, top, w, h) を返す."""
+        h, w = img.shape[:2]
+        scale = min(box_w / w, box_h / h)
+        pw, ph = int(w * scale), int(h * scale)
+        pl = int(left) if align_left else int(left + (box_w - pw) / 2)
+        pt = int(top)
+        pic = slide.shapes.add_picture(io.BytesIO(encode_jpeg(img, max_px, self.quality)),
+                                       pl, pt, pw, ph)
+        pic.line.color.rgb = C_LINE
+        pic.line.width = Pt(0.75)
+        return pl, pt, pw, ph
+
+    def badge(self, slide, left, top, number: int, size):
+        shp = slide.shapes.add_shape(MSO_SHAPE.OVAL, int(left), int(top), int(size), int(size))
+        shp.fill.solid()
+        shp.fill.fore_color.rgb = C_ACCENT
+        shp.line.fill.background()
+        shp.shadow.inherit = False
+        tf = shp.text_frame
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.vertical_anchor = MSO_ANCHOR.MIDDLE
+        tf.word_wrap = False
+        p = tf.paragraphs[0]
+        p.alignment = PP_ALIGN.CENTER
+        r = p.add_run()
+        r.text = str(number)
+        _set_font(r, 12 if number < 100 else 9, bold=True, color=C_WHITE, name=self.font)
+
+    def arrow(self, slide, x1, y, x2):
+        conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, int(x1), int(y), int(x2), int(y))
+        conn.line.color.rgb = C_ACCENT
+        conn.line.width = Pt(2.25)
+        ln = conn.line._get_or_add_ln()
+        ln.append(ln.makeelement(qn("a:tailEnd"), {"type": "triangle", "w": "med", "len": "med"}))
+
+    @staticmethod
+    def notes(slide, text: str) -> None:
+        slide.notes_slide.notes_text_frame.text = text
+
+    # --- スライド ----------------------------------------------------
+    def new_content_slide(self, title: str):
+        """上部にタイトルを持つスライドを作り、(slide, 本文領域 left, top, width, height) を返す."""
+        slide = self.prs.slides.add_slide(self.content_layout)
+        margin = Inches(0.4)
+        title_ph = next((p for p in slide.placeholders
+                         if p.placeholder_format.type == PP_PLACEHOLDER.TITLE), None)
+        if title_ph is not None:
+            title_ph.text_frame.text = title
+            top = title_ph.top + title_ph.height + Inches(0.15)
+        else:
+            self.text(slide, margin, Inches(0.2), self.W - margin * 2, Inches(0.65), title, 26,
+                      bold=True, anchor=MSO_ANCHOR.MIDDLE)
+            bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, margin, Inches(0.88),
+                                         self.W - margin * 2, Inches(0.04))
+            bar.fill.solid()
+            bar.fill.fore_color.rgb = C_ACCENT
+            bar.line.fill.background()
+            bar.shadow.inherit = False
+            top = Inches(1.05)
+        for el in self.extra_placeholders:  # テンプレートの日付・フッター・ページ番号
+            slide.shapes._spTree.append(copy.deepcopy(el))
+        if self.footer is not None:
+            for ph in list(slide.placeholders):
+                if ph.placeholder_format.type == PP_PLACEHOLDER.FOOTER:
+                    if self.footer:
+                        ph.text_frame.text = self.footer
+                    else:
+                        ph._element.getparent().remove(ph._element)
+        bottom = self.H - Inches(0.45)
+        if self.extra_placeholders:
+            bottom = min(bottom, self.H - Inches(0.5))
+        return slide, margin, top, self.W - margin * 2, bottom - top
+
+    def cover(self, story: Story, info: VideoInfo, n_items: int, thumb: np.ndarray | None):
+        slide = self.prs.slides.add_slide(self.cover_layout)
+        meta = f"{info.path.name}（{fmt_time(info.duration)}・{n_items} シーン）"
+        title_ph = next((p for p in slide.placeholders if p.placeholder_format.type in
+                         (PP_PLACEHOLDER.CENTER_TITLE, PP_PLACEHOLDER.TITLE)), None)
+        sub_ph = next((p for p in slide.placeholders
+                       if p.placeholder_format.type == PP_PLACEHOLDER.SUBTITLE), None)
+        if title_ph is not None:
+            tf = title_ph.text_frame
+            tf.text = story.title
+            if story.subtitle:  # サブタイトルはタイトルの上に小さく
+                p = tf.paragraphs[0]
+                new_p = copy.deepcopy(p._p)
+                p._p.addprevious(new_p)
+                tf.paragraphs[0].runs[0].text = story.subtitle
+                for r in tf.paragraphs[0].runs:
+                    r.font.size = Pt(24)
+            sub_lines = [self.cover_subtitle] if self.cover_subtitle else []
+            sub_lines.append(meta if not self.cover_subtitle else "")
+            if sub_ph is not None:
+                sub_ph.text_frame.text = "\n".join(l for l in sub_lines if l)
+            # 動画情報はノートへ (テンプレートの表紙デザインを崩さない)
+            self.notes(slide, f"動画: {info.path.name}\n長さ: {fmt_time(info.duration)}\n"
+                              f"作成日: {_dt.date.today():%Y-%m-%d}")
+            return
+
+        # テンプレート無し: 自前で描画
+        m = Inches(0.6)
+        bar = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, Inches(2.75), self.W, Inches(0.08))
+        bar.fill.solid()
+        bar.fill.fore_color.rgb = C_ACCENT
+        bar.line.fill.background()
+        if story.subtitle:
+            self.text(slide, m, Inches(0.8), self.W - m * 2, Inches(0.6), story.subtitle, 22,
+                      color=C_SUB, anchor=MSO_ANCHOR.BOTTOM)
+        self.text(slide, m, Inches(1.4), self.W - m * 2, Inches(1.3), story.title, 36,
+                  bold=True, anchor=MSO_ANCHOR.BOTTOM)
+        self.text(slide, m, Inches(3.0), Inches(6.5), Inches(1.2),
+                  f"動画: {info.path.name}\n長さ: {fmt_time(info.duration)}　/　{n_items} シーン\n"
+                  f"作成日: {_dt.date.today():%Y-%m-%d}", 16, color=C_SUB)
+        if thumb is not None:
+            self.picture(slide, thumb, Inches(7.6), Inches(3.3), Inches(5.2), Inches(3.6),
+                         max_px=1280)
+
+    def overview(self, items: list[Item]):
         per_page = 24
-        for page_start in range(0, n, per_page):
-            chunk = scenes[page_start:page_start + per_page]
-            s = prs.slides.add_slide(blank)
-            label = "全体の流れ" + (f" ({page_start // per_page + 1})" if n > per_page else "")
-            add_text(s, MARGIN, Inches(0.25), Inches(8), Inches(0.6), label, 24, bold=True)
+        for page_start in range(0, len(items), per_page):
+            chunk = items[page_start:page_start + per_page]
+            label = "全体の流れ" + (f"（{page_start // per_page + 1}）" if len(items) > per_page else "")
+            slide, left, top, width, height = self.new_content_slide(label)
             cols = 6 if len(chunk) > 12 else 4 if len(chunk) > 6 else 3
-            rows = -(-len(chunk) // cols)
-            area_top, area_h = Inches(1.0), SLIDE_H - Inches(1.0) - Inches(0.7)
-            cw = (SLIDE_W - MARGIN * 2) / cols
-            ch = area_h / max(rows, 2 if cols == 3 else rows)
-            for k, sc in enumerate(chunk):
+            rows = max(-(-len(chunk) // cols), 2)
+            cw, ch = width / cols, height / rows
+            for k, it in enumerate(chunk):
                 r, c = divmod(k, cols)
-                x, y = MARGIN + cw * c, area_top + ch * r
-                if sc.image is not None:
-                    add_picture_fit(s, sc.image, x + Inches(0.08), y, cw - Inches(0.16),
-                                    ch - Inches(0.3), max_px=640, quality=opts.quality)
-                add_text(s, x, y + ch - Inches(0.3), cw, Inches(0.28),
-                         f"{page_start + k + 1}.  {fmt_time(sc.start)}", 10, color=C_SUB,
-                         align=PP_ALIGN.CENTER)
-            add_timeline(s, scenes, range(page_start, page_start + len(chunk)), duration)
-            _notes(s, "\n".join(f"{page_start + k + 1}. {fmt_time(sc.start)} - {fmt_time(sc.end)}"
-                                for k, sc in enumerate(chunk)))
+                x, y = left + cw * c, top + ch * r
+                if it.image is not None:
+                    self.picture(slide, it.image, x + Inches(0.06), y, cw - Inches(0.12),
+                                 ch - Inches(0.32), max_px=640)
+                self.text(slide, x, y + ch - Inches(0.3), cw, Inches(0.28),
+                          f"{page_start + k + 1}. {it.title or fmt_time(it.start)}", 10,
+                          color=C_SUB, align=PP_ALIGN.CENTER)
 
-    # --- シーン詳細 (グリッド + 矢印でストーリーを表現) -------------
-    per = opts.cols * opts.rows
-    gap_x = Inches(0.55) if opts.cols > 1 else 0  # 矢印を入れる余白
-    gap_y = Inches(0.15)
-    area_top = Inches(0.95)
-    area_bottom = SLIDE_H - Inches(0.6)
-    cell_w = (SLIDE_W - MARGIN * 2 - gap_x * (opts.cols - 1)) / opts.cols
-    cell_h = (area_bottom - area_top - gap_y * (opts.rows - 1)) / opts.rows
-    cap_h = Inches(0.32)
-    total_pages = -(-len(scenes) // per)
+    def story_slide(self, spec: SlideSpec, first_number: int):
+        """上部にタイトル、本文に静止画 2〜4 枚 (各画像にタイトル) を配置する."""
+        slide, left, top, width, height = self.new_content_slide(spec.title)
+        n = len(spec.items)
+        cols, rows = {1: (1, 1), 2: (2, 1), 3: (3, 1)}.get(n, (2, 2))
+        size = ITEM_TITLE_PT.get(n, ITEM_TITLE_MIN_PT)
+        gap_x = Inches(0.5) if rows == 1 and cols > 1 else Inches(0.3)
+        gap_y = Inches(0.2)
+        cw = (width - gap_x * (cols - 1)) / cols
+        ch = (height - gap_y * (rows - 1)) / rows
+        title_h = Pt(size) * 1.5
+        badge = Pt(size) * 1.15
+        side_desc = rows == 2  # 2×2 のときは説明を画像の右に置き、画像を大きく保つ
+        desc_pt = 12 if side_desc else 14
+        max_px = 1600 if n <= 2 else 1100
+        desc_h = Inches(0.95) if n <= 3 else Inches(0.6)
 
-    for page, page_start in enumerate(range(0, len(scenes), per), 1):
-        chunk = scenes[page_start:page_start + per]
-        s = prs.slides.add_slide(blank)
-        first, last = page_start + 1, page_start + len(chunk)
-        head = f"シーン {first}" if first == last else f"シーン {first}–{last}"
-        add_text(s, MARGIN, Inches(0.22), Inches(9), Inches(0.6), head, 24, bold=True)
-        add_text(s, SLIDE_W - MARGIN - Inches(3.5), Inches(0.3), Inches(3.5), Inches(0.5),
-                 f"{title}　{page}/{total_pages}", 11, color=C_SUB, align=PP_ALIGN.RIGHT)
+        if rows == 1:  # 横 1 列のときは、画像の高さに合わせて上下中央に寄せる
+            ih = ch - title_h - Inches(0.05) - desc_h
+            ph_max = max((min(cw / it.image.shape[1], ih / it.image.shape[0]) * it.image.shape[0]
+                          for it in spec.items if it.image is not None), default=ih)
+            block = title_h + Inches(0.05) + ph_max + Inches(0.06) + desc_h
+            top += max(0, (height - block) / 2) * 0.8
 
         placed = []
-        for k, sc in enumerate(chunk):
-            r, c = divmod(k, opts.cols)
-            x = MARGIN + (cell_w + gap_x) * c
-            y = area_top + (cell_h + gap_y) * r
-            if sc.image is not None:
-                pl, pt, pw, ph = add_picture_fit(s, sc.image, x, y, cell_w, cell_h - cap_h,
-                                                 max_px=opts.img_px, quality=opts.quality)
+        for k, it in enumerate(spec.items):
+            r, c = divmod(k, cols)
+            x = left + (cw + gap_x) * c
+            y = top + (ch + gap_y) * r
+            # 静止画のタイトル (番号バッジ + タイトル)
+            self.badge(slide, x, y + (title_h - badge) / 2, first_number + k, badge)
+            tx = x + badge + Inches(0.08)
+            tw = cw - badge - Inches(0.08)
+            t_size = size
+            if it.title:  # 長いタイトルは 18pt まで縮めて 1 行に収める
+                fit = int(Emu(int(tw)).pt / (len(it.title) * 1.0))
+                t_size = max(ITEM_TITLE_MIN_PT, min(size, fit))
+            self.text(slide, tx, y, tw, title_h, it.title or fmt_time(it.start), t_size,
+                      bold=True, color=C_TEXT, anchor=MSO_ANCHOR.MIDDLE)
+            iy = y + title_h + Inches(0.05)
+            time_txt = f"{fmt_time(it.start)}–{fmt_time(it.end)}"
+            if side_desc:
+                ih = ch - title_h - Inches(0.05)
+                iw = cw * 0.68
+                if it.image is not None:
+                    pl, pt, pw, ph = self.picture(slide, it.image, x, iy, iw, ih,
+                                                  max_px=max_px, align_left=True)
+                else:
+                    pl, pt, pw, ph = int(x), int(iy), int(iw), int(ih)
+                dx = pl + pw + Inches(0.12)
+                box = self.text(slide, dx, pt, x + cw - dx, ph,
+                                (it.description + "\n" if it.description else "") + time_txt,
+                                desc_pt, color=C_SUB)
             else:
-                pl, pt, pw, ph = int(x), int(y), int(cell_w), int(cell_h - cap_h)
-            add_badge(s, pl - Inches(0.12), pt - Inches(0.12), page_start + k + 1)
-            add_text(s, pl, pt + ph + Inches(0.02), pw, cap_h,
-                     f"{fmt_time(sc.start)} – {fmt_time(sc.end)}　({sc.end - sc.start:.0f}秒)",
-                     11, color=C_SUB)
+                ih = ch - title_h - Inches(0.05) - desc_h
+                if it.image is not None:
+                    pl, pt, pw, ph = self.picture(slide, it.image, x, iy, cw, ih, max_px=max_px)
+                else:
+                    pl, pt, pw, ph = int(x), int(iy), int(cw), int(ih)
+                box = self.text(slide, pl, pt + ph + Inches(0.06), pw, desc_h,
+                                (it.description + "\n" if it.description else "") + time_txt,
+                                desc_pt, color=C_SUB)
+            for r in box.text_frame.paragraphs[-1].runs:  # 最終行の時刻は小さめに
+                r.font.size = Pt(10)
             placed.append((pl, pt, pw, ph))
 
-        # 読む順に矢印 (同じ行は横矢印、行送りは右端→次行左端へは描かず番号で示す)
-        for k in range(len(placed) - 1):
-            if (k + 1) % opts.cols == 0:
-                continue
-            l1, t1, w1, h1 = placed[k]
-            l2, t2, w2, h2 = placed[k + 1]
-            yy = int(t1 + h1 / 2)
-            add_arrow(s, l1 + w1 + Inches(0.08), yy, l2 - Inches(0.08), yy)
+        if rows == 1:  # 横並びのときはストーリーの流れを矢印で示す
+            for k in range(len(placed) - 1):
+                l1, t1, w1, h1 = placed[k]
+                l2 = placed[k + 1][0]
+                if l2 - (l1 + w1) > Inches(0.25):
+                    self.arrow(slide, l1 + w1 + Inches(0.06), t1 + h1 / 2, l2 - Inches(0.06))
 
-        add_timeline(s, scenes, range(page_start, page_start + len(chunk)), duration)
-        _notes(s, "\n".join(
-            f"[{page_start + k + 1}] {fmt_time(sc.start)} - {fmt_time(sc.end)}: （説明を記入）"
-            for k, sc in enumerate(chunk)))
+        self.notes(slide, "\n".join(
+            f"[{first_number + k}] {fmt_time(it.start)}–{fmt_time(it.end)} {it.title}"
+            + (f"\n    {it.description}" if it.description else "")
+            for k, it in enumerate(spec.items)))
 
-    return prs
+    def save(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.prs.save(str(path))
 
 
-# --------------------------------------------------------------------------
+def build_presentation(info: VideoInfo, story: Story, *, template: Path | None = None,
+                       overview: bool = False, quality: int = 85, footer: str | None = None):
+    deck = Deck(template, quality, footer)
+    items = story.items()
+    deck.cover(story, info, len(items), items[-1].image if items else None)
+    if overview and items:
+        deck.overview(items)
+    number = 1
+    for spec in story.slides:
+        deck.story_slide(spec, number)
+        number += len(spec.items)
+    return deck
+
+
+# ==========================================================================
 # CLI
-# --------------------------------------------------------------------------
-
-def parse_layout(text: str) -> tuple[int, int]:
-    try:
-        c, r = (int(v) for v in text.lower().split("x"))
-        if c < 1 or r < 1 or c * r > 12:
-            raise ValueError
-        return c, r
-    except ValueError:
-        raise argparse.ArgumentTypeError("--layout は 列x行 の形式で指定してください (例: 2x2, 3x2, 1x1)")
-
+# ==========================================================================
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -485,27 +849,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("videos", nargs="+", type=Path, help="入力動画ファイル (複数可)")
     p.add_argument("-o", "--output", type=Path,
                    help="出力 .pptx パス、またはフォルダ (省略時は動画と同じ場所に <動画名>.pptx)")
-    p.add_argument("--mode", choices=["scene", "interval"], default="scene",
+
+    g = p.add_argument_group("スライド構成")
+    g.add_argument("--template", type=Path,
+                   help="テンプレートの .pptx (フォルダを指定するとその中の最初の .pptx)")
+    g.add_argument("--per-slide", type=int, choices=[2, 3, 4], default=4,
+                   help="1 スライドに配置する静止画の最大枚数 (2〜4、既定: 4)")
+    g.add_argument("--ai", action="store_true",
+                   help="Claude で静止画の内容を読み取り、ストーリーとタイトルを構成する")
+    g.add_argument("--ai-model", default=AI_MODEL, help=f"--ai で使うモデル (既定: {AI_MODEL})")
+    g.add_argument("--ai-context", help="--ai に渡す補足情報 (動画の目的・対象者など)")
+    g.add_argument("--story", type=Path,
+                   help="ストーリー JSON から生成する (シーン検出・AI をスキップ)")
+    g.add_argument("--save-story", type=Path, metavar="JSON",
+                   help="ストーリーを JSON に保存する (--ai 使用時は既定で <出力名>.story.json)")
+    g.add_argument("--title", help="表紙のタイトル (既定: 動画ファイル名 / AI の提案)")
+    g.add_argument("--footer",
+                   help="テンプレートのフッター文字を置き換える (\"\" で消す。既定: テンプレートのまま)")
+    g.add_argument("--overview", action="store_true", help="「全体の流れ」(サムネイル一覧) スライドを追加")
+
+    d = p.add_argument_group("シーン検出")
+    d.add_argument("--mode", choices=["scene", "interval"], default="scene",
                    help="scene: 画面の変化でシーン分割 (既定) / interval: 一定間隔で切り出し")
-    p.add_argument("--interval", type=float, default=10.0,
+    d.add_argument("--interval", type=float, default=10.0,
                    help="interval モードの切り出し間隔 [秒] (既定: 10)")
-    p.add_argument("--threshold", type=float, default=0.08,
+    d.add_argument("--threshold", type=float, default=0.08,
                    help="シーン切替とみなす画面変化率 0〜1 (既定: 0.08。小さいほどシーンが増える)")
-    p.add_argument("--min-duration", type=float, default=2.0,
+    d.add_argument("--min-duration", type=float, default=2.0,
                    help="1 シーンの最短長さ [秒] (既定: 2)")
-    p.add_argument("--max-scenes", type=int, default=24, help="シーン数の上限 (既定: 24)")
-    p.add_argument("--min-scenes", type=int, default=4, help="シーン数の下限 (既定: 4)")
-    p.add_argument("--sample-step", type=float, default=0.5,
+    d.add_argument("--max-scenes", type=int, default=24, help="シーン数の上限 (既定: 24)")
+    d.add_argument("--min-scenes", type=int, default=4, help="シーン数の下限 (既定: 4)")
+    d.add_argument("--sample-step", type=float, default=0.5,
                    help="解析時のサンプリング間隔 [秒] (既定: 0.5)")
-    p.add_argument("--layout", type=parse_layout, default=(2, 2),
-                   help="1 スライドあたりの配置 列x行 (既定: 2x2)")
-    p.add_argument("--title", help="表紙のタイトル (既定: 動画ファイル名)")
-    p.add_argument("--no-overview", action="store_true", help="「全体の流れ」スライドを作らない")
-    p.add_argument("--save-frames", type=Path, metavar="DIR",
+
+    o = p.add_argument_group("その他")
+    o.add_argument("--save-frames", type=Path, metavar="DIR",
                    help="切り出した静止画を JPEG としてこのフォルダにも保存する")
-    p.add_argument("--quality", type=int, default=85, help="JPEG 品質 1〜100 (既定: 85)")
-    p.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    o.add_argument("--quality", type=int, default=85, help="JPEG 品質 1〜100 (既定: 85)")
+    o.add_argument("-q", "--quiet", action="store_true", help="進捗を表示しない")
+    o.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
 
@@ -517,41 +899,76 @@ def resolve_output(video: Path, output: Path | None, multiple: bool) -> Path:
     return output / f"{video.stem}.pptx"
 
 
-def process(video: Path, out: Path, args) -> Path:
+def resolve_template(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    if path.is_dir():
+        found = sorted(f for f in path.glob("*.pptx") if not f.name.startswith("~$"))
+        if not found:
+            raise FileNotFoundError(f"テンプレート (.pptx) が見つかりません: {path}")
+        return found[0]
+    if not path.exists():
+        raise FileNotFoundError(f"テンプレートが見つかりません: {path}")
+    return path
+
+
+def process(video: Path, out: Path, args, template: Path | None) -> Path:
     log = (lambda *a: None) if args.quiet else (lambda *a: print(*a, file=sys.stderr))
     log(f"▶ {video.name}")
+    multiple = len(args.videos) > 1
     cap, info = open_video(video)
     try:
-        if args.mode == "interval":
-            scenes = interval_scenes(info.duration, args.interval)
+        if args.story:
+            story = Story.from_json(args.story.read_text(encoding="utf-8"))
+            for it in story.items():
+                it.image = grab_frame(cap, info, it.time)
+            log(f"  ストーリーを読み込みました: {args.story}")
         else:
-            times, smalls = sample_video(cap, info, args.sample_step, progress=not args.quiet)
-            scenes = detect_scenes(
-                times, smalls, threshold=args.threshold, min_duration=args.min_duration,
-                max_scenes=args.max_scenes, min_scenes=args.min_scenes, end_time=info.duration)
-        log(f"  {len(scenes)} シーンを検出")
-        grab_frames(cap, info, scenes)
+            if args.mode == "interval":
+                scenes = interval_scenes(info.duration, args.interval)
+            else:
+                times, smalls = sample_video(cap, info, args.sample_step, progress=not args.quiet)
+                scenes = detect_scenes(
+                    times, smalls, threshold=args.threshold, min_duration=args.min_duration,
+                    max_scenes=args.max_scenes, min_scenes=args.min_scenes,
+                    end_time=info.duration)
+            log(f"  {len(scenes)} シーンを検出")
+            grab_frames(cap, info, scenes)
+            if args.ai:
+                story = ai_story(scenes, video.name, args.per_slide, model=args.ai_model,
+                                 extra=args.ai_context, log=log)
+            else:
+                story = auto_story(scenes, video.stem, args.per_slide)
     finally:
         cap.release()
 
+    if args.title and not multiple:
+        story.title = args.title
+    story.title = story.title or video.stem
+    story = normalize_story(story, args.per_slide)
+
+    story_path = args.save_story
+    if story_path and multiple:
+        story_path = story_path.parent / f"{video.stem}.story.json"
+    if story_path is None and args.ai:
+        story_path = out.with_suffix(".story.json")
+    if story_path:
+        story_path.parent.mkdir(parents=True, exist_ok=True)
+        story_path.write_text(story.to_json(), encoding="utf-8")
+        log(f"  ストーリーを保存: {story_path}")
+
     if args.save_frames:
-        d = args.save_frames / video.stem if len(args.videos) > 1 else args.save_frames
+        d = args.save_frames / video.stem if multiple else args.save_frames
         d.mkdir(parents=True, exist_ok=True)
-        for i, sc in enumerate(scenes, 1):
-            if sc.image is not None:
-                name = f"{i:03d}_{fmt_time(sc.frame_time).replace(':', '-')}.jpg"
-                ok, buf = cv2.imencode(".jpg", sc.image, [cv2.IMWRITE_JPEG_QUALITY, args.quality])
-                if ok:
-                    (d / name).write_bytes(buf.tobytes())  # 日本語パス対応のため imwrite を使わない
+        for i, it in enumerate(story.items(), 1):
+            if it.image is not None:  # 日本語パス対応のため imwrite を使わない
+                name = f"{i:03d}_{fmt_time(it.time).replace(':', '-')}.jpg"
+                (d / name).write_bytes(encode_jpeg(it.image, 10**6, args.quality))
         log(f"  静止画を保存: {d}")
 
-    cols, rows = args.layout
-    prs = build_presentation(info, scenes, DeckOptions(
-        cols=cols, rows=rows, title=args.title if len(args.videos) == 1 else None,
-        overview=not args.no_overview, quality=args.quality,
-        img_px=1920 if cols * rows == 1 else 1280 if cols * rows <= 4 else 960))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    prs.save(str(out))
+    deck = build_presentation(info, story, template=template, overview=args.overview,
+                              quality=args.quality, footer=args.footer)
+    deck.save(out)
     log(f"  保存しました: {out}")
     return out
 
@@ -560,12 +977,19 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):  # 文字コード非対応のコンソールでも落ちないように
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.story and len(args.videos) > 1:
+        parser.error("--story は動画 1 本のときだけ指定できます")
+    try:
+        template = resolve_template(args.template)
+    except FileNotFoundError as e:
+        parser.error(str(e))
     multiple = len(args.videos) > 1
     failed = 0
     for video in args.videos:
         try:
-            process(video, resolve_output(video, args.output, multiple), args)
+            process(video, resolve_output(video, args.output, multiple), args, template)
         except Exception as e:  # 1 本失敗しても残りは続ける
             failed += 1
             print(f"エラー: {video}: {e}", file=sys.stderr)

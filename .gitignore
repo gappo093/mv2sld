@@ -20,6 +20,10 @@ venv/
 !examples/**/*.pptx
 frames/
 output/
+*.story.json
+
+# テンプレート (所属・氏名・ロゴを含むため共有しない)
+template/
 
 # OS / Editor
 .DS_Store

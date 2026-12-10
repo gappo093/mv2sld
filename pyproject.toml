@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ai = ["anthropic"]
 dev = ["pytest"]
 
 [project.scripts]
