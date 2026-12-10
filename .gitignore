@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# 入出力ファイル (動画・生成物はリポジトリに含めない)
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.wmv
+*.webm
+*.m4v
+*.pptx
+!examples/**/*.pptx
+frames/
+output/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+~$*

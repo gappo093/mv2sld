@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mv2sld"
+dynamic = ["version"]
+description = "動画からシーンを切り出し、ストーリーが分かる PowerPoint スライドを生成するツール"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+    "opencv-python-headless>=4.8",
+    "numpy>=1.24",
+    "python-pptx>=0.6.22",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+mv2sld = "mv2sld:main"
+
+[tool.setuptools]
+py-modules = ["mv2sld"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mv2sld.__version__" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
