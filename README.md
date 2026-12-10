@@ -34,7 +34,7 @@
 ## インストール
 
 ```bash
-git clone https://github.com/<your-account>/mv2sld.git
+git clone https://github.com/gappo093/mv2sld.git
 cd mv2sld
 pip install -r requirements.txt
 ```
