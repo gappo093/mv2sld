@@ -240,3 +240,14 @@ def test_ai_story_parses_response(monkeypatch):
     assert captured["model"] == mv2sld.AI_MODEL
     images = [c for c in captured["messages"][0]["content"] if c["type"] == "image"]
     assert len(images) == 3
+
+
+def test_apply_punctuation():
+    story = mv2sld.Story("表紙、題。", "副題、", [mv2sld.SlideSpec("見出し。", [
+        mv2sld.Item(time=0, start=0, end=1, title="画像、A", description="道示12.2.5と照合、範囲内。")])])
+    mv2sld.apply_punctuation(story, "comma")
+    assert story.title == "表紙，題．" and story.subtitle == "副題，"
+    assert story.slides[0].title == "見出し．"
+    assert story.items()[0].description == "道示12.2.5と照合，範囲内．"  # 半角の . はそのまま
+    mv2sld.apply_punctuation(story, "touten")
+    assert story.items()[0].description == "道示12.2.5と照合、範囲内。"

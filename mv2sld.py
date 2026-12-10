@@ -306,6 +306,26 @@ class Story:
         return [i for s in self.slides for i in s.items]
 
 
+# 句読点のスタイル: comma = 「，」「．」 (既定) / touten = 「、」「。」
+PUNCTUATION = {
+    "comma": str.maketrans({"、": "，", "。": "．"}),
+    "touten": str.maketrans({"，": "、", "．": "。"}),
+}
+
+
+def apply_punctuation(story: "Story", style: str) -> "Story":
+    """ストーリー内の文章の句読点を統一する (半角の「,」「.」は変えない)."""
+    table = PUNCTUATION[style]
+    story.title = story.title.translate(table)
+    story.subtitle = story.subtitle.translate(table)
+    for s in story.slides:
+        s.title = s.title.translate(table)
+        for it in s.items:
+            it.title = it.title.translate(table)
+            it.description = it.description.translate(table)
+    return story
+
+
 def _scene_item(sc: Scene, title: str = "", description: str = "") -> Item:
     return Item(time=sc.frame_time, start=sc.start, end=sc.end,
                 title=title, description=description, image=sc.image)
@@ -901,6 +921,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--save-story", type=Path, metavar="JSON",
                    help="ストーリーを JSON に保存する (--ai 使用時は既定で <出力名>.story.json)")
     g.add_argument("--title", help="表紙のタイトル (既定: 動画ファイル名 / AI の提案)")
+    g.add_argument("--punctuation", choices=list(PUNCTUATION), default="comma",
+                   help="句読点。comma: 「，」「．」 (既定) / touten: 「、」「。」")
     g.add_argument("--footer",
                    help="テンプレートのフッター文字を置き換える (\"\" で消す。既定: テンプレートのまま)")
     g.add_argument("--overview", action="store_true", help="「全体の流れ」(サムネイル一覧) スライドを追加")
@@ -983,6 +1005,7 @@ def process(video: Path, out: Path, args, template: Path | None) -> Path:
         story.title = args.title
     story.title = story.title or video.stem
     story = normalize_story(story, args.per_slide, log=log)
+    story = apply_punctuation(story, args.punctuation)
 
     story_path = args.save_story
     if story_path and multiple:
