@@ -168,6 +168,11 @@ def test_template_and_story(video: Path, template: Path, tmp_path: Path):
     # 静止画の下の説明文は 18pt
     desc = next(sh for sh in slides[1].shapes if sh.has_text_frame and sh.text_frame.text == "説明1")
     assert desc.text_frame.paragraphs[0].runs[0].font.size.pt == 18
+    # 丸の中の番号は 18pt
+    ovals = [sh for s in slides[1:] for sh in s.shapes
+             if sh.shape_type == 1 and sh.has_text_frame and sh.text_frame.text.isdigit()]
+    assert [sh.text_frame.text for sh in ovals] == ["1", "2", "3", "4", "5", "6"]
+    assert all(sh.text_frame.paragraphs[0].runs[0].font.size.pt == 18 for sh in ovals)
     # 4 枚配置のスライドでは 12pt
     desc4 = next(sh for sh in slides[2].shapes if sh.has_text_frame and sh.text_frame.text == "説明3")
     assert desc4.text_frame.paragraphs[0].runs[0].font.size.pt == 12

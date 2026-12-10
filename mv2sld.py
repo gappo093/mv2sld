@@ -508,6 +508,9 @@ SLIDE_H_169 = Inches(7.5)
 # 静止画のタイトルの文字サイズ (1 スライドの枚数ごと)。18〜22pt
 ITEM_TITLE_PT = {1: 22, 2: 22, 3: 18, 4: 18}
 ITEM_TITLE_MIN_PT = 18
+# 静止画の番号 (丸の中の数字) の文字サイズと、丸の直径の倍率
+BADGE_PT = 18
+BADGE_SCALE = 1.75
 # 静止画の下の説明文の文字サイズ (左が基本。収まらないときだけ段階的に縮める)
 #   rows=1: 2 枚の横並び → 18pt / rows=2: 4 枚の 2×2 → 12pt (画像を大きく保つため)
 DESC_PT_STEPS = {1: (18, 16, 14), 2: (12, 11, 10)}
@@ -662,7 +665,7 @@ class Deck:
         p.alignment = PP_ALIGN.CENTER
         r = p.add_run()
         r.text = str(number)
-        _set_font(r, 12 if number < 100 else 9, bold=True, color=C_WHITE, name=self.font)
+        _set_font(r, BADGE_PT, bold=True, color=C_WHITE, name=self.font)
 
     def arrow(self, slide, x1, y, x2):
         conn = slide.shapes.add_connector(MSO_CONNECTOR.STRAIGHT, int(x1), int(y), int(x2), int(y))
@@ -785,8 +788,8 @@ class Deck:
         gap_y = Inches(0.15)
         cw = (width - gap_x * (cols - 1)) / cols
         ch = (height - gap_y * (rows - 1)) / rows
-        title_h = Pt(size) * 1.5
-        badge = Pt(size) * 1.15
+        badge = Pt(BADGE_PT) * BADGE_SCALE  # 丸の直径 (2 桁の番号も収まる大きさ)
+        title_h = max(Pt(size) * 1.5, badge + Pt(4))
         time_w = Inches(1.15)
         max_px = 1600 if rows == 1 else 1100
 
